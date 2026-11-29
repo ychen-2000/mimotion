@@ -74,8 +74,8 @@ def main() -> int:
     app.time_bj = app.get_beijing_time().replace(hour=9, minute=0, second=0, microsecond=0)
 
     os.environ.pop("GITHUB_EVENT_NAME", None)
-    os.environ["CRON_HOURS"] = "3,5,7"  # 北京 11/13/15，末次 15 点
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 44)
+    os.environ["CRON_HOURS"] = "3,4,5,6,7,8"  # 北京 11/12/13/14/15/16，末次 16 点
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 30)
     scheduled_min, scheduled_max = app.get_min_max_for_run()
     check((scheduled_min, scheduled_max) == (7363, 10227), "midday scheduled run uses time ratio")
 
@@ -87,12 +87,17 @@ def main() -> int:
     manual_min, manual_max = app.get_min_max_for_run()
     check((manual_min, manual_max) == (9000, 9000), "manual dispatch floors at 9000 steps")
 
-    # 末次定时执行（北京15点，UTC7）也用完整步数范围刷满
+    # 末次定时执行（北京16点，UTC8）用完整步数范围刷满
     app.config = {"MIN_STEP": "15000", "MAX_STEP": "16000"}
     os.environ["GITHUB_EVENT_NAME"] = "schedule"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 44)
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
     final_min, final_max = app.get_min_max_for_run()
     check((final_min, final_max) == (15000, 16000), "final scheduled run uses full range (fills steps)")
+    # 15:30 是倒数第二次，仍按时间比例
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 30)
+    app.time_bj = _dt.datetime(2026, 11, 29, 15, 30)
+    middle_min, middle_max = app.get_min_max_for_run()
+    check(middle_max < 16000, "15:30 scheduled run still uses time ratio (not final)")
     os.environ.pop("GITHUB_EVENT_NAME", None)
 
     # Date resolver: explicit date wins; default falls back to Beijing today.
@@ -137,23 +142,24 @@ def main() -> int:
     push_util.push_results(ok_results, "s", push_util.PushConfig(is_final_run=False))
     check(sent == [], "success does NOT push on non-final run")
 
-    # 末次判断：CRON_HOURS=3,5,7 -> 北京末次 15 点；手动触发不算末次。
+    # 末次判断：CRON_HOURS=3,4,5,6,7,8 -> 北京末次 16 点；手动触发不算末次。
     app.config = {}
     original_bjt = app.get_beijing_time
-    # CRON_HOURS=3,5,7 -> 北京末次 15 点
-    os.environ["CRON_HOURS"] = "3,5,7"
-    check(app.get_last_run_hour({}) == 15, "CRON_HOURS 3,5,7 -> Beijing 15 as last hour")
+    os.environ["CRON_HOURS"] = "3,4,5,6,7,8"
+    check(app.get_last_run_hour({}) == 16, "CRON_HOURS 3,4,5,6,7,8 -> Beijing 16 as last hour")
     check(app.get_last_run_hour({"PUSH_PLUS_HOUR": "20"}) == 20, "PUSH_PLUS_HOUR overrides last hour")
     os.environ["GITHUB_EVENT_NAME"] = "schedule"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 44)
-    check(app.is_final_scheduled_run({}) is True, "schedule at 15:44 counted as final")
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 44)
-    check(app.is_final_scheduled_run({}) is False, "schedule at 11:44 not final")
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 17, 10)
-    check(app.is_final_scheduled_run({}) is True, "delayed schedule at 17:10 still final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
+    check(app.is_final_scheduled_run({}) is True, "schedule at 16:30 counted as final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 30)
+    check(app.is_final_scheduled_run({}) is False, "schedule at 15:30 not final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 30)
+    check(app.is_final_scheduled_run({}) is False, "schedule at 11:30 not final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 18, 10)
+    check(app.is_final_scheduled_run({}) is True, "delayed schedule at 18:10 still final")
     os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 44)
-    check(app.is_final_scheduled_run({}) is False, "manual dispatch at 15:44 not final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
+    check(app.is_final_scheduled_run({}) is False, "manual dispatch at 16:30 not final")
     app.get_beijing_time = original_bjt
     os.environ.pop("GITHUB_EVENT_NAME", None)
 
