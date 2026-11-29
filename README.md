@@ -89,8 +89,8 @@
   | PWD                     | 小米运动登录密码，仅支持小米运动账号对应的密码                                                                                        |
   | MIN_STEP                | 最小步数                                                                                                           |
   | MAX_STEP                | 最大步数，最大步数和最小步数随机范围随着时间线性增加，北京时间22点达到最大值                                                                        |
-  | PUSH_PLUS_TOKEN         | 推送加的个人token,申请地址[pushplus](https://www.pushplus.plus/push1.html)，工作流执行完成后推送每个账号的执行状态信息，如没有则不要填写                |
-  | PUSH_PLUS_HOUR          | 限制只在某个整点进行pushplus的推送，值为整数，比如设置21，则只在北京时间21点XX分执行时才进行pushplus的消息推送。如不设置或值非数字则每次执行后都会进行推送                       |
+  | PUSH_PLUS_TOKEN         | 推送加的个人token,申请地址[pushplus](https://www.pushplus.plus/push1.html)，用于失败提醒与当天末次成功的完成提醒，如没有则不推送                          |
+  | PUSH_PLUS_HOUR          | 可选：指定当天最后一次定时执行的北京整点（如 21）。不填时自动从 run.yml 的 cron 推断末次时间（默认北京 21 点）。推送策略：只要有账号失败立即推送；全部成功仅在末次定时执行推送一次 |
   | PUSH_WECHAT_WEBHOOK_KEY | 企业微信推送通知的key，企业微信webhook机器人推送全地址为：https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={机器人的key}，这里配置{机器人的key} |
   | PUSH_PLUS_MAX           | 设置pushplus最大推送账号详情数，默认为30，超过30个账号将只推送概要信息：多少个成功多少个失败。因为数量太多会导致内容过长无法推送。具体最大值请自行调试                              |
   | TELEGRAM_BOT_TOKEN      | 设置telegram机器人的token，同时需要配置TELEGRAM_CHAT_ID，否则不会执行推送                                                            |
@@ -173,9 +173,15 @@ python3 scripts/backfill.py 2026-11-23..2026-11-27
 
 手动触发（包括脚本触发和 GitHub 页面 `Run workflow`）时，步数会使用 CONFIG 中配置的完整范围，不再按当前时间比例折算，并保底 9000 步以上；定时任务仍按当前时间比例计算。
 
-失败提醒会复用 `CONFIG` 中已有的 `PUSH_PLUS_TOKEN`，无需额外配置。若 `CONFIG` 中未配置 PushPlus token，则不会发送失败提醒，不影响原有推送和刷步数逻辑。
+推送策略（复用 `CONFIG` 中已有的 `PUSH_PLUS_TOKEN`，无需额外配置）：
 
-账号刷步失败时会单独推送 PushPlus 提醒，但不会让 `刷步数` 工作流失败；这样 `Random Cron` 仍可在本次执行成功后正常更新随机 cron。只有真正的运行故障（如 checkout、pip、Python 异常、token 提交失败等）才会触发工作流失败提醒。
+- 有账号刷步失败：立即推送一次失败提醒，不受时段限制。
+- 全部成功：只在当天最后一次定时执行后推送一次完成提醒；凌晨、白天等中间执行成功后不再推送，避免刷屏。
+- 手动触发/补刷：成功后不推送完成提醒；若失败仍会推送失败提醒。
+
+"当天末次"默认从 `run.yml` 的 cron 推断（当前为北京时间 21 点那次），也可在 `CONFIG` 的 `PUSH_PLUS_HOUR` 中显式指定。定时任务可能因排队延迟，当前时间达到或超过末次整点即视为末次。
+
+账号刷步失败不会让 `刷步数` 工作流失败，因此 `Random Cron` 仍可在本次执行成功后正常更新随机 cron。只有真正的运行故障（如 checkout、pip、Python 异常、token 提交失败等）才会触发工作流级别的失败提醒。
 
 ### 六、感谢列表
 

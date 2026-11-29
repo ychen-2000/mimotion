@@ -46,6 +46,37 @@ def get_min_max_for_run():
     return get_min_max_by_time()
 
 
+def get_last_run_hour(_config):
+    """返回当天最后一次定时执行的北京小时。优先用户配置，其次从 cron 推断。"""
+    push_hour = _config.get('PUSH_PLUS_HOUR')
+    if push_hour is not None and str(push_hour).strip().isdigit():
+        return int(push_hour)
+    # 从 run.yml 的 cron 表达式推断最大 UTC 小时，换算为北京时间
+    try:
+        with open('.github/workflows/run.yml', encoding='utf-8') as f:
+            content = f.read()
+        match = re.search(r"cron:\s*'(\d+)\s+([\d,]+)\s+\*\s+\*\s+\*'", content)
+        if match:
+            hours = [int(h) for h in match.group(2).split(',')]
+            if hours:
+                return (max(hours) + 8) % 24
+    except Exception as e:
+        print(f"读取cron表达式推断末次时间失败：{e}")
+    return 21  # 兜底：默认北京时间21点
+
+
+def is_final_scheduled_run(_config):
+    """是否当天最后一次定时执行：仅此类成功运行推送完成通知。"""
+    if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "schedule":
+        return False  # 手动触发/补刷不推成功通知
+    hour = get_beijing_time().hour
+    last_hour = get_last_run_hour(_config)
+    # 定时任务可能排队延迟1-2小时，当前小时达到或超过末次小时即视为末次
+    result = hour >= last_hour
+    print(f"末次判断：当前北京{hour}点，末次{last_hour}点，是否末次：{result}")
+    return result
+
+
 # 虚拟ip地址
 def fake_ip():
     # 随便找的国内IP段：223.64.0.0 - 223.117.255.255
@@ -326,7 +357,8 @@ if __name__ == "__main__":
             push_plus_max=get_int_value_default(config, 'PUSH_PLUS_MAX', 30),
             push_wechat_webhook_key=config.get('PUSH_WECHAT_WEBHOOK_KEY'),
             telegram_bot_token=config.get('TELEGRAM_BOT_TOKEN'),
-            telegram_chat_id=config.get('TELEGRAM_CHAT_ID')
+            telegram_chat_id=config.get('TELEGRAM_CHAT_ID'),
+            is_final_run=is_final_scheduled_run(config)
         )
         sleep_seconds = config.get('SLEEP_GAP')
         if sleep_seconds is None or sleep_seconds == '':

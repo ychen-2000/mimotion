@@ -25,13 +25,16 @@ class PushConfig:
                  push_plus_max=30,
                  push_wechat_webhook_key=None,
                  telegram_bot_token=None,
-                 telegram_chat_id=None):
+                 telegram_chat_id=None,
+                 is_final_run=False):
         self.push_plus_token = push_plus_token
         self.push_plus_hour = push_plus_hour
         self.push_plus_max = int(push_plus_max) if push_plus_max else 30
         self.push_wechat_webhook_key = push_wechat_webhook_key
         self.telegram_bot_token = telegram_bot_token
         self.telegram_chat_id = telegram_chat_id
+        # 是否为当天最后一次定时执行：全部成功时只有末次才推送完成通知
+        self.is_final_run = is_final_run
 
 
 def push_plus(token, title, content):
@@ -136,8 +139,18 @@ def push_telegram_bot(bot_token, chat_id, content):
 
 
 def push_results(exec_results, summary, config: PushConfig):
-    """推送所有结果"""
-    if not_in_push_time_range(config):
+    """
+    推送执行结果（统一门控，避免每天多次刷屏）：
+    - 只要有账号失败：立即推送失败提醒（不受时段限制）
+    - 全部成功：只有当天最后一次定时执行才推送完成提醒
+    """
+    has_failure = any(r.get('success') is not True for r in exec_results)
+    if has_failure:
+        print("存在执行失败的账号，推送失败提醒")
+    elif config.is_final_run:
+        print("当天末次定时执行且全部成功，推送完成提醒")
+    else:
+        print("全部成功但非当天末次定时执行，跳过推送")
         return
     push_to_push_plus(exec_results, summary, config)
     push_to_wechat_webhook(exec_results, summary, config)

@@ -104,17 +104,61 @@ def main() -> int:
         raise AssertionError("invalid MIMOTION_DATE accepted in zepp_helper")
     os.environ.pop("MIMOTION_DATE", None)
 
-    # Workflow wiring exists.
+    # 推送门控：失败总是推；成功仅末次推；中间/手动不推。
+    import util.push_util as push_util
+
+    sent = []
+    push_util.push_to_push_plus = lambda results, summary, cfg: sent.append("pushplus")
+    push_util.push_to_wechat_webhook = lambda results, summary, cfg: None
+    push_util.push_to_telegram_bot = lambda results, summary, cfg: None
+
+    fail_results = [{"user": "u", "success": False, "msg": "fail"}]
+    ok_results = [{"user": "u", "success": True, "msg": "success"}]
+
+    sent.clear()
+    push_util.push_results(fail_results, "s", push_util.PushConfig(is_final_run=False))
+    check(sent == ["pushplus"], "failure pushes immediately even when not final")
+
+    sent.clear()
+    push_util.push_results(ok_results, "s", push_util.PushConfig(is_final_run=True))
+    check(sent == ["pushplus"], "success pushes when final run")
+
+    sent.clear()
+    push_util.push_results(ok_results, "s", push_util.PushConfig(is_final_run=False))
+    check(sent == [], "success does NOT push on non-final run")
+
+    # 末次判断：cron 推断默认北京21点；手动触发不算末次。
+    app.config = {}
+    check(app.get_last_run_hour({}) == 21, "last run hour inferred as Beijing 21")
+    check(app.get_last_run_hour({"PUSH_PLUS_HOUR": "20"}) == 20, "PUSH_PLUS_HOUR overrides last hour")
+
+    import datetime as _dt
+
+    original_bjt = app.get_beijing_time
+    os.environ["GITHUB_EVENT_NAME"] = "schedule"
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 21, 44)
+    check(app.is_final_scheduled_run({}) is True, "schedule at 21:44 counted as final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 44)
+    check(app.is_final_scheduled_run({}) is False, "schedule at 15:44 not final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 23, 10)
+    check(app.is_final_scheduled_run({}) is True, "delayed schedule at 23:10 still final")
+    os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 21, 44)
+    check(app.is_final_scheduled_run({}) is False, "manual dispatch at 21:44 not final")
+    app.get_beijing_time = original_bjt
+    os.environ.pop("GITHUB_EVENT_NAME", None)
+
+    # Workflow wiring exists (重复的账号失败推送步骤已删除).
     workflow = (ROOT / ".github/workflows/run.yml").read_text(encoding="utf-8")
     for needle in [
         "target_date:",
         "MIMOTION_DATE: ${{ inputs.target_date }}",
         "GITHUB_EVENT_NAME: ${{ github.event_name }}",
         "if: failure()",
-        "账号刷步失败时推送 PushPlus",
         "git diff --cached --quiet",
     ]:
         check(needle in workflow, f"workflow contains {needle!r}")
+    check("账号刷步失败时推送 PushPlus" not in workflow, "duplicate account-failure push step removed")
 
     print("ALL SELF-TESTS PASSED")
     return 0
