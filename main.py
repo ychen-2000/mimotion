@@ -34,23 +34,36 @@ def get_min_max_by_time(hour=None, minute=None):
 
 
 def get_min_max_for_run():
-    """手动执行（含补刷）直接用完整步数范围；定时执行按当前时间比例计算。"""
+    """手动执行（含补刷）与当天末次定时执行直接用完整步数范围；其余定时按时间比例。"""
     min_step = get_int_value_default(config, 'MIN_STEP', 18000)
     max_step = get_int_value_default(config, 'MAX_STEP', 25000)
-    if os.environ.get("GITHUB_EVENT_NAME", "").strip() == "workflow_dispatch":
+    event = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+    manual = event == "workflow_dispatch"
+    final = is_final_scheduled_run(config)
+    if manual or final:
         # 手动补刷保底 9000 步，避免 CONFIG 里 MIN_STEP 配得过小
         min_step = max(min_step, 9000)
         max_step = max(max_step, min_step)
-        print(f"手动触发：使用完整步数范围 {min_step}~{max_step}，不按当前时间比例折算")
+        reason = "手动触发" if manual else "当天末次定时执行"
+        print(f"{reason}：使用完整步数范围 {min_step}~{max_step}，不按当前时间比例折算")
         return min_step, max_step
     return get_min_max_by_time()
 
 
 def get_last_run_hour(_config):
-    """返回当天最后一次定时执行的北京小时。优先用户配置，其次从 cron 推断。"""
+    """返回当天最后一次定时执行的北京小时。优先 PUSH_PLUS_HOUR，其次 CRON_HOURS，最后从 cron 推断。"""
     push_hour = _config.get('PUSH_PLUS_HOUR')
     if push_hour is not None and str(push_hour).strip().isdigit():
         return int(push_hour)
+    # CRON_HOURS 是 UTC 小时列表（如 3,5,7），不受 cron 动态剔除影响，最可靠
+    cron_hours_env = os.environ.get("CRON_HOURS", "").strip()
+    if cron_hours_env:
+        try:
+            hours = [int(h) for h in cron_hours_env.split(',') if h.strip().isdigit()]
+            if hours:
+                return (max(hours) + 8) % 24
+        except Exception as e:
+            print(f"解析 CRON_HOURS 失败：{e}")
     # 从 run.yml 的 cron 表达式推断最大 UTC 小时，换算为北京时间
     try:
         with open('.github/workflows/run.yml', encoding='utf-8') as f:

@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import types
+import datetime as _dt
 from datetime import datetime as _datetime, timedelta as _timedelta, timezone as _timezone
 from pathlib import Path
 
@@ -66,15 +67,17 @@ def main() -> int:
             raise AssertionError(f"invalid date/range accepted: {bad}")
     print("PASS invalid/future/backward ranges rejected")
 
-    # Step strategy: scheduled runs use time ratio; manual dispatch uses full range with 9000 floor.
+    # Step strategy: midday scheduled uses time ratio; manual/final use full range with 9000 floor.
     import main as app
 
     app.config = {"MIN_STEP": "18000", "MAX_STEP": "25000"}
     app.time_bj = app.get_beijing_time().replace(hour=9, minute=0, second=0, microsecond=0)
 
     os.environ.pop("GITHUB_EVENT_NAME", None)
+    os.environ["CRON_HOURS"] = "3,5,7"  # 北京 11/13/15，末次 15 点
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 44)
     scheduled_min, scheduled_max = app.get_min_max_for_run()
-    check((scheduled_min, scheduled_max) == (7363, 10227), "scheduled 09:00 uses time ratio")
+    check((scheduled_min, scheduled_max) == (7363, 10227), "midday scheduled run uses time ratio")
 
     os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
     manual_min, manual_max = app.get_min_max_for_run()
@@ -83,6 +86,13 @@ def main() -> int:
     app.config = {"MIN_STEP": "5000", "MAX_STEP": "6000"}
     manual_min, manual_max = app.get_min_max_for_run()
     check((manual_min, manual_max) == (9000, 9000), "manual dispatch floors at 9000 steps")
+
+    # 末次定时执行（北京15点，UTC7）也用完整步数范围刷满
+    app.config = {"MIN_STEP": "15000", "MAX_STEP": "16000"}
+    os.environ["GITHUB_EVENT_NAME"] = "schedule"
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 44)
+    final_min, final_max = app.get_min_max_for_run()
+    check((final_min, final_max) == (15000, 16000), "final scheduled run uses full range (fills steps)")
     os.environ.pop("GITHUB_EVENT_NAME", None)
 
     # Date resolver: explicit date wins; default falls back to Beijing today.
@@ -127,24 +137,23 @@ def main() -> int:
     push_util.push_results(ok_results, "s", push_util.PushConfig(is_final_run=False))
     check(sent == [], "success does NOT push on non-final run")
 
-    # 末次判断：cron 推断默认北京21点；手动触发不算末次。
+    # 末次判断：CRON_HOURS=3,5,7 -> 北京末次 15 点；手动触发不算末次。
     app.config = {}
-    check(app.get_last_run_hour({}) == 21, "last run hour inferred as Beijing 21")
-    check(app.get_last_run_hour({"PUSH_PLUS_HOUR": "20"}) == 20, "PUSH_PLUS_HOUR overrides last hour")
-
-    import datetime as _dt
-
     original_bjt = app.get_beijing_time
+    # CRON_HOURS=3,5,7 -> 北京末次 15 点
+    os.environ["CRON_HOURS"] = "3,5,7"
+    check(app.get_last_run_hour({}) == 15, "CRON_HOURS 3,5,7 -> Beijing 15 as last hour")
+    check(app.get_last_run_hour({"PUSH_PLUS_HOUR": "20"}) == 20, "PUSH_PLUS_HOUR overrides last hour")
     os.environ["GITHUB_EVENT_NAME"] = "schedule"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 21, 44)
-    check(app.is_final_scheduled_run({}) is True, "schedule at 21:44 counted as final")
     app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 44)
-    check(app.is_final_scheduled_run({}) is False, "schedule at 15:44 not final")
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 23, 10)
-    check(app.is_final_scheduled_run({}) is True, "delayed schedule at 23:10 still final")
+    check(app.is_final_scheduled_run({}) is True, "schedule at 15:44 counted as final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 44)
+    check(app.is_final_scheduled_run({}) is False, "schedule at 11:44 not final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 17, 10)
+    check(app.is_final_scheduled_run({}) is True, "delayed schedule at 17:10 still final")
     os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 21, 44)
-    check(app.is_final_scheduled_run({}) is False, "manual dispatch at 21:44 not final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 44)
+    check(app.is_final_scheduled_run({}) is False, "manual dispatch at 15:44 not final")
     app.get_beijing_time = original_bjt
     os.environ.pop("GITHUB_EVENT_NAME", None)
 
