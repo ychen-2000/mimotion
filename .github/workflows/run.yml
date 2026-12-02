@@ -6,7 +6,9 @@ concurrency:
 
 on:
   schedule:
-    - cron: '30 3,4,5,6,7,8 * * *'
+    - cron: '30 3,4,5,6 * * *'
+    - cron: '53 6 * * *'
+    - cron: '23 7 * * *'
   workflow_dispatch:
     inputs:
       target_date:
@@ -39,8 +41,8 @@ jobs:
             AES_KEY: ${{ secrets.AES_KEY }}
             MIMOTION_DATE: ${{ inputs.target_date }}
             GITHUB_EVENT_NAME: ${{ github.event_name }}
+            GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
             GITHUB_TOKEN: ${{ secrets.PAT }}
-            CRON_HOURS: ${{ vars.CRON_HOURS }}
         run: |
           pip3 install requests pytz pycryptodome
           python3 main.py

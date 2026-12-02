@@ -1,8 +1,9 @@
 # -*- coding: utf8 -*-
 import math
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, time as _dt_time
 import urllib.error
+import urllib.parse
 import urllib.request
 import pytz
 import uuid
@@ -49,44 +50,30 @@ def get_min_max_for_run(full_range_run=False, final_scheduled_run=False):
     return get_min_max_by_time()
 
 
-def get_last_run_hour(_config):
-    """返回当天最后一次定时执行的北京小时。优先 PUSH_PLUS_HOUR，其次 CRON_HOURS，最后从 cron 推断。"""
-    push_hour = _config.get('PUSH_PLUS_HOUR')
-    if push_hour is not None and str(push_hour).strip().isdigit():
-        return int(push_hour)
-    # CRON_HOURS 是 UTC 小时列表（如 3,5,7），不受 cron 动态剔除影响，最可靠
-    cron_hours_env = os.environ.get("CRON_HOURS", "").strip()
-    if cron_hours_env:
-        try:
-            hours = [int(h) for h in cron_hours_env.split(',') if h.strip().isdigit()]
-            if hours:
-                return (max(hours) + 8) % 24
-        except Exception as e:
-            print(f"解析 CRON_HOURS 失败：{e}")
-    # 从 run.yml 的 cron 表达式推断最大 UTC 小时，换算为北京时间
-    try:
-        with open('.github/workflows/run.yml', encoding='utf-8') as f:
-            content = f.read()
-        match = re.search(r"cron:\s*'(\d+)\s+([\d,]+)\s+\*\s+\*\s+\*'", content)
-        if match:
-            hours = [int(h) for h in match.group(2).split(',')]
-            if hours:
-                return (max(hours) + 8) % 24
-    except Exception as e:
-        print(f"读取cron表达式推断末次时间失败：{e}")
-    return 21  # 兜底：默认北京时间21点
+PARTIAL_SCHEDULE_CRON = '30 3,4,5,6 * * *'
+LATE_PARTIAL_SCHEDULE_CRON = '53 6 * * *'
+FINAL_SCHEDULE_CRON = '23 7 * * *'
+FINAL_START_BJ = _dt_time(15, 23)
 
 
-def is_final_scheduled_run(_config):
-    """是否当天最后一次定时执行：仅此类成功运行推送完成通知。"""
+def get_scheduled_cron():
+    """从 schedule 事件载荷读取原始 cron；非 schedule 返回空字符串。"""
     if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "schedule":
-        return False  # 手动触发/补刷不推成功通知
-    hour = get_beijing_time().hour
-    last_hour = get_last_run_hour(_config)
-    # 定时任务可能排队延迟1-2小时，当前小时达到或超过末次小时即视为末次
-    result = hour >= last_hour
-    print(f"末次判断：当前北京{hour}点，末次{last_hour}点，是否末次：{result}")
+        return ""
+    return os.environ.get("GITHUB_EVENT_SCHEDULE", "").strip()
+
+
+def is_final_scheduled_run(_config=None):
+    """只有字面量末次 cron 身份才是末次定时执行；调度延迟不改变身份。"""
+    schedule_cron = get_scheduled_cron()
+    result = schedule_cron == FINAL_SCHEDULE_CRON
+    print(f"末次判断：事件 cron={schedule_cron!r}，末次={FINAL_SCHEDULE_CRON!r}，是否末次：{result}")
     return result
+
+
+def is_partial_scheduled_run():
+    """所有非末次的 schedule 身份都按中间槽位处理，未知 cron 也先预检。"""
+    return os.environ.get("GITHUB_EVENT_NAME", "").strip() == "schedule" and not is_final_scheduled_run()
 
 
 # 虚拟ip地址
@@ -398,13 +385,16 @@ def _completion_artifact_exists(token, target_date, now):
     """检查仓库中是否存在目标日期的完成 artifact；只有未过期且未删除才算达标。"""
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     expected_name = f"mimotion-complete-{target_date}"
+    query = urllib.parse.urlencode({"per_page": 100, "name": expected_name})
     artifacts_data = _github_api_request(
-        f"https://api.github.com/repos/{repo}/actions/artifacts?per_page=100",
+        f"https://api.github.com/repos/{repo}/actions/artifacts?{query}",
         token,
         timeout=20,
     )
-    for artifact in artifacts_data.get("artifacts", []):
-        if artifact.get("name") != expected_name:
+    if not isinstance(artifacts_data, dict) or not isinstance(artifacts_data.get("artifacts"), list):
+        raise ValueError(f"artifact API 返回格式异常：{str(artifacts_data)[:200]}")
+    for artifact in artifacts_data["artifacts"]:
+        if not isinstance(artifact, dict) or artifact.get("name") != expected_name:
             continue
         if artifact.get("expired") is True or artifact.get("deleted_at"):
             continue
@@ -413,6 +403,27 @@ def _completion_artifact_exists(token, target_date, now):
             continue
         return True
     return False
+
+
+def should_skip_partial_run(token, target_date, now):
+    """中间槽位防覆盖预检：到点后或已有当日完成标记则跳过；查询异常一律不提交部分刷步。"""
+    if not is_partial_scheduled_run():
+        return False, "not-a-scheduled-partial-run"
+    if now.tzinfo is None:
+        now = now.astimezone(pytz.timezone('Asia/Shanghai'))
+    if now.time() >= FINAL_START_BJ:
+        return True, "reached-final-slot-start-15:23-bj"
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not token or not repo:
+        return True, "missing-github-token-or-repository-cannot-verify-completion"
+    try:
+        artifact_found = _completion_artifact_exists(token, target_date, now)
+    except Exception as exc:
+        print(f"完成标记检查失败，跳过中间槽位以免覆盖已完成数据：{exc}")
+        return True, "completion-artifact-check-failed"
+    if artifact_found:
+        return True, "target-date-completion-artifact-exists"
+    return False, "no-completion-artifact-and-before-final-slot-start"
 
 
 def check_previous_day_and_notify():
@@ -477,7 +488,15 @@ def check_previous_day_and_notify():
 if __name__ == "__main__":
     # 北京时间与目标日期都在启动时固化，避免跨天时数据日期和完成标记不一致。
     time_bj = get_beijing_time()
-    os.environ["MIMOTION_DATE"] = zeppHelper.resolve_target_date()
+    target_date = zeppHelper.resolve_target_date()
+    os.environ["MIMOTION_DATE"] = target_date
+    skip_partial, skip_reason = should_skip_partial_run(
+        os.environ.get("GITHUB_TOKEN", "").strip(), target_date, time_bj
+    )
+    if skip_partial:
+        print(f"中间槽位跳过任何账号提交，原因：{skip_reason}")
+        check_previous_day_and_notify()
+        raise SystemExit(0)
     encrypt_support = False
     user_tokens = dict()
     if os.environ.__contains__("AES_KEY") is True:
@@ -504,7 +523,7 @@ if __name__ == "__main__":
             exit(1)
         # 创建推送配置对象
         event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
-        final_scheduled_run = event_name == "schedule" and is_final_scheduled_run(config)
+        final_scheduled_run = is_final_scheduled_run(config)
         full_range_run = event_name == "workflow_dispatch" or final_scheduled_run
         push_config = push_util.PushConfig(
             push_plus_token=config.get('PUSH_PLUS_TOKEN'),

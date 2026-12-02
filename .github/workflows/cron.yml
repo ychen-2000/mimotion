@@ -1,28 +1,16 @@
 name: Random Cron
 on:
-  workflow_run:
-    workflows: ["刷步数"]
-    types:
-      - completed
   workflow_dispatch:
 
 jobs:
-  repo-sync:
+  show-fixed-schedule:
     runs-on: ubuntu-latest
     timeout-minutes: 3
-    if: github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch'
     steps:
-      - uses: actions/checkout@v3
-        with:
-          token: ${{ secrets.PAT }} #此处PAT需要申请，教程详见：README
-      - name: random cron
+      - name: Print fixed schedule
         run: |
-          source cron_convert.sh
-          echo "configed CRON_HOURS ${{ vars.CRON_HOURS }}"
-          persist_execute_log ${{ github.event_name }} ${{ vars.CRON_HOURS }}
-          git config user.name github-actions
-          git config user.email github-actions@users.noreply.github.com
-          git add .
-          current=`TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S'`
-          git commit -m "[${current}] random cron trigger by ${{ github.event_name }}"
-          git push origin master
+          echo "Fixed schedules in .github/workflows/run.yml:"
+          echo "  '30 3,4,5,6 * * *'  # 11:30-14:30 Beijing, partial runs"
+          echo "  '53 6 * * *'        # 14:53 Beijing, partial run"
+          echo "  '23 7 * * *'        # 15:23 Beijing, final full run"
+          echo "Random Cron workflow rewriting is disabled; repository is unchanged."

@@ -77,17 +77,22 @@ def main() -> int:
             raise AssertionError(f"invalid date/range accepted: {bad}")
     print("PASS invalid/future/backward ranges rejected")
 
-    # Step strategy: midday scheduled uses time ratio; manual/final use full range with 9000 floor.
+    # Step strategy: fixed partial slots use time ratio; manual/final use full range with 9000 floor.
     import main as app
 
     app.config = {"MIN_STEP": "18000", "MAX_STEP": "25000"}
     app.time_bj = app.get_beijing_time().replace(hour=9, minute=0, second=0, microsecond=0)
 
     os.environ.pop("GITHUB_EVENT_NAME", None)
-    os.environ["CRON_HOURS"] = "3,4,5,6,7,8"  # 北京 11/12/13/14/15/16，末次 16 点
+    os.environ.pop("GITHUB_EVENT_SCHEDULE", None)
+    os.environ.pop("CRON_HOURS", None)
     app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 30)
     scheduled_min, scheduled_max = app.get_min_max_for_run(False, False)
-    check((scheduled_min, scheduled_max) == (7363, 10227), "midday scheduled run uses time ratio")
+    check((scheduled_min, scheduled_max) == (7363, 10227), "11:30 partial run uses time ratio")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 14, 53)
+    app.time_bj = _dt.datetime(2026, 11, 29, 14, 53)
+    delayed_min, delayed_max = app.get_min_max_for_run(False, False)
+    check((delayed_min, delayed_max) == (12177, 16912), "14:53 partial run uses time ratio")
 
     os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
     manual_min, manual_max = app.get_min_max_for_run(True, False)
@@ -97,18 +102,21 @@ def main() -> int:
     manual_min, manual_max = app.get_min_max_for_run(True, False)
     check((manual_min, manual_max) == (9000, 9000), "manual dispatch floors at 9000 steps")
 
-    # 末次定时执行（北京16点，UTC8）用完整步数范围刷满
+    # 末次定时执行用完整步数范围刷满，身份只看事件 cron，不看实际运行时间。
     app.config = {"MIN_STEP": "15000", "MAX_STEP": "16000"}
     os.environ["GITHUB_EVENT_NAME"] = "schedule"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
-    final_min, final_max = app.get_min_max_for_run(True, True)
-    check((final_min, final_max) == (15000, 16000), "final scheduled run uses full range (fills steps)")
-    # 15:30 是倒数第二次，仍按时间比例
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 30)
-    app.time_bj = _dt.datetime(2026, 11, 29, 15, 30)
-    middle_min, middle_max = app.get_min_max_for_run(False, False)
-    check(middle_max < 16000, "15:30 scheduled run still uses time ratio (not final)")
+    os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 23)
+    final_min, final_max = app.get_min_max_for_run(True, app.is_final_scheduled_run(app.config))
+    check((final_min, final_max) == (15000, 16000), "15:23 final scheduled run uses full range (fills steps)")
+    # 14:53 是倒数第二次，即使被延迟到 15:40 仍按时间比例、不是末次身份。
+    os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 40)
+    app.time_bj = _dt.datetime(2026, 11, 29, 15, 40)
+    middle_min, middle_max = app.get_min_max_for_run(False, app.is_final_scheduled_run(app.config))
+    check(middle_max < 16000, "delayed 14:53 partial stays time-ratio (not final)")
     os.environ.pop("GITHUB_EVENT_NAME", None)
+    os.environ.pop("GITHUB_EVENT_SCHEDULE", None)
 
     # Date resolver: explicit date wins; default falls back to Beijing today.
     import util.zepp_helper as zepp
@@ -152,26 +160,28 @@ def main() -> int:
     push_util.push_results(ok_results, "s", push_util.PushConfig(is_final_run=False))
     check(sent == [], "success does NOT push on non-final run")
 
-    # 末次判断：CRON_HOURS=3,4,5,6,7,8 -> 北京末次 16 点；手动触发不算末次。
+    # 末次判断：只认字面量 github.event.schedule；实际小时/CRON_HOURS/PUSH_PLUS_HOUR 不再改变身份。
     app.config = {}
     original_bjt = app.get_beijing_time
     os.environ["CRON_HOURS"] = "3,4,5,6,7,8"
-    check(app.get_last_run_hour({}) == 16, "CRON_HOURS 3,4,5,6,7,8 -> Beijing 16 as last hour")
-    check(app.get_last_run_hour({"PUSH_PLUS_HOUR": "20"}) == 20, "PUSH_PLUS_HOUR overrides last hour")
     os.environ["GITHUB_EVENT_NAME"] = "schedule"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
-    check(app.is_final_scheduled_run({}) is True, "schedule at 16:30 counted as final")
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 30)
-    check(app.is_final_scheduled_run({}) is False, "schedule at 15:30 not final")
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 11, 30)
-    check(app.is_final_scheduled_run({}) is False, "schedule at 11:30 not final")
+    os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 23)
+    check(app.is_final_scheduled_run({}) is True, "literal final cron counted as final")
     app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 18, 10)
-    check(app.is_final_scheduled_run({}) is True, "delayed schedule at 18:10 still final")
+    check(app.is_final_scheduled_run({}) is True, "delayed final cron stays final")
+    os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 40)
+    check(app.is_final_scheduled_run({}) is False, "delayed partial cron never becomes final")
+    os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
+    check(app.is_final_scheduled_run({"PUSH_PLUS_HOUR": "20"}) is True,
+          "PUSH_PLUS_HOUR does not override literal final cron")
     os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
-    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
-    check(app.is_final_scheduled_run({}) is False, "manual dispatch at 16:30 not final")
+    app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 23)
+    check(app.is_final_scheduled_run({}) is False, "manual dispatch is never final even at final time")
     app.get_beijing_time = original_bjt
     os.environ.pop("GITHUB_EVENT_NAME", None)
+    os.environ.pop("GITHUB_EVENT_SCHEDULE", None)
 
     # 跨天补漏检测：以昨天完成 artifact 为准，mock urllib 覆盖有效/过期/缺失/去重场景。
     FIXED_NOW = _datetime(2026, 12, 2, 12, 0, tzinfo=_timezone(_timedelta(hours=8)))
@@ -211,7 +221,7 @@ def main() -> int:
 
         return calls, _fake_urlopen
 
-    env_keys = ("GITHUB_EVENT_NAME", "GITHUB_TOKEN", "GITHUB_REPOSITORY")
+    env_keys = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY")
     old_env = {key: os.environ.get(key) for key in env_keys}
     old_get_bjt = app.get_beijing_time
     try:
@@ -221,6 +231,7 @@ def main() -> int:
 
         # 场景1：昨天有未过期的精确命名 artifact -> 不通知。
         os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
         valid_artifact = [{
             "name": "mimotion-complete-2026-12-01",
             "expired": False,
@@ -259,6 +270,7 @@ def main() -> int:
 
         # 防重复：今天有精确标题的成功/queued/pending notify run -> 不再 dispatch。
         os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
         expected_title = "mimotion 昨日达标未确认（2026-12-01）"
         for run in [
             {"display_title": expected_title, "status": "completed", "conclusion": "success",
@@ -316,7 +328,7 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         old_cwd = os.getcwd()
-        old_env = {key: os.environ.get(key) for key in ("GITHUB_EVENT_NAME", "MIMOTION_DATE", "CRON_HOURS")}
+        old_env = {key: os.environ.get(key) for key in ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "MIMOTION_DATE", "CRON_HOURS")}
         old_write = app.write_completion_marker
         old_persist = app.persist_user_tokens
         try:
@@ -363,20 +375,22 @@ def main() -> int:
 
             marker.unlink(missing_ok=True)
 
-            # 北京 16:30 的末次定时：写 marker。
+            # 北京 15:23 的末次定时：写 marker。
             os.environ["GITHUB_EVENT_NAME"] = "schedule"
-            app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
+            os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
+            app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 23)
             _install_execute_stubs(app, results_ok)
             app.execute(full_range_run=True)
-            check(marker.is_file(), "final scheduled success writes completion marker")
+            check(marker.is_file(), "15:23 final scheduled success writes completion marker")
 
             # 北京 11:30 的中间槽位：即使全部成功也不写 marker。
             marker.unlink()
+            os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
             _install_execute_stubs(app, results_ok, full_range=False)
             app.execute(full_range_run=False)
             check(not marker.exists(), "intermediate scheduled success does not write completion marker")
 
-            # 状态决策只计算一次：执行中途跨过 16:00 也不改变步数范围和完成结论。
+            # 状态决策只计算一次：执行中途跨过 15:23 也不改变步数范围和完成结论。
             marker.unlink(missing_ok=True)
             decisions = []
             original_is_final = app.is_final_scheduled_run
@@ -388,21 +402,22 @@ def main() -> int:
             app.is_final_scheduled_run = _counting_is_final
             app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 30)
             event_name = os.environ["GITHUB_EVENT_NAME"]
+            schedule = os.environ["GITHUB_EVENT_SCHEDULE"]
             config_value = app.config
             try:
-                event_name = os.environ["GITHUB_EVENT_NAME"]
-                config_value = app.config
                 app.config = {"MIN_STEP": "15000", "MAX_STEP": "16000"}
-                final = event_name == "schedule" and app.is_final_scheduled_run(app.config)
+                os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
+                final = app.is_final_scheduled_run(app.config)
                 full_range = event_name == "workflow_dispatch" or final
                 min_step, max_step = app.get_min_max_for_run(full_range, final)
-                app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 16, 30)
+                app.get_beijing_time = lambda: _dt.datetime(2026, 11, 29, 15, 40)
                 _install_execute_stubs(app, results_ok, full_range=full_range)
                 app.execute(full_range)
             finally:
                 app.is_final_scheduled_run = original_is_final
                 app.config = config_value
                 os.environ["GITHUB_EVENT_NAME"] = event_name
+                os.environ["GITHUB_EVENT_SCHEDULE"] = schedule
             check((min_step, max_step) == (15000, 16000) and marker.is_file() and len(decisions) == 1,
                   "run decision is computed once and reused for steps and completion")
         finally:
@@ -415,12 +430,90 @@ def main() -> int:
                 else:
                     os.environ[key] = value
 
+    # 中间槽位防覆盖预检：终时段、已有完成标记、API 异常均跳过；仅身份为 partial 才生效。
+    partial_check_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY")
+    old_partial_env = {key: os.environ.get(key) for key in partial_check_env}
+    old_artifact_check = app._completion_artifact_exists
+    try:
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
+        os.environ["GITHUB_TOKEN"] = "test-token"
+        os.environ["GITHUB_REPOSITORY"] = "owner/repo"
+        before_final = _datetime(2026, 12, 2, 14, 52, tzinfo=_timezone(_timedelta(hours=8)))
+        at_final = _datetime(2026, 12, 2, 15, 23, tzinfo=_timezone(_timedelta(hours=8)))
+        delayed = _datetime(2026, 12, 2, 16, 5, tzinfo=_timezone(_timedelta(hours=8)))
+
+        app._completion_artifact_exists = lambda token, date, now: (_ for _ in ()).throw(
+            AssertionError("artifact API must not be queried after final slot start")
+        )
+        check(app.should_skip_partial_run("test-token", "2026-12-02", at_final)
+              == (True, "reached-final-slot-start-15:23-bj"),
+              "partial run at/after 15:23 skips before any API query")
+        check(app.should_skip_partial_run("test-token", "2026-12-02", delayed)[0] is True,
+              "delayed partial run after final slot always skips")
+
+        app._completion_artifact_exists = lambda token, date, now: True
+        check(app.should_skip_partial_run("test-token", "2026-12-02", before_final)
+              == (True, "target-date-completion-artifact-exists"),
+              "partial run skips when target-date completion artifact exists")
+
+        def _raise_api(_token, _date, _now):
+            raise RuntimeError("API down")
+
+        app._completion_artifact_exists = _raise_api
+        check(app.should_skip_partial_run("test-token", "2026-12-02", before_final)
+              == (True, "completion-artifact-check-failed"),
+              "partial run skips when artifact API query fails")
+
+        app._completion_artifact_exists = lambda token, date, now: False
+        os.environ.pop("GITHUB_TOKEN", None)
+        check(app.should_skip_partial_run("", "2026-12-02", before_final)
+              == (True, "missing-github-token-or-repository-cannot-verify-completion"),
+              "partial run skips when completion cannot be verified")
+        os.environ["GITHUB_TOKEN"] = "test-token"
+        check(app.should_skip_partial_run("test-token", "2026-12-02", before_final)
+              == (False, "no-completion-artifact-and-before-final-slot-start"),
+              "partial run proceeds only before final slot with verified no artifact")
+
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.FINAL_SCHEDULE_CRON
+        check(app.should_skip_partial_run("test-token", "2026-12-02", delayed)[0] is False,
+              "final schedule is exempt from partial skip guard")
+        os.environ["GITHUB_EVENT_SCHEDULE"] = "0 3 * * *"
+        check(app.should_skip_partial_run("test-token", "2026-12-02", at_final)[0] is True,
+              "unknown/stale schedule cron is treated as partial and guarded")
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        check(app.should_skip_partial_run("test-token", "2026-12-02", delayed)[0] is False,
+              "manual run is exempt from partial skip guard")
+    finally:
+        app._completion_artifact_exists = old_artifact_check
+        for key, value in old_partial_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    # Artifact query uses server-side exact name filter, and malformed responses fail loudly.
+    with _mock.patch.object(app, "_github_api_request", return_value={"artifacts": []}) as api:
+        check(app._completion_artifact_exists("t", "2026-12-02", FIXED_NOW) is False,
+              "empty exact artifact query is treated as no marker")
+        query = api.call_args.args[0]
+        check("name=mimotion-complete-2026-12-02" in query and "per_page=100" in query,
+              "artifact API uses exact name filter")
+    with _mock.patch.object(app, "_github_api_request", return_value={"unexpected": "shape"}):
+        try:
+            app._completion_artifact_exists("t", "2026-12-02", FIXED_NOW)
+        except ValueError:
+            print("PASS malformed artifact API response raises")
+        else:
+            raise AssertionError("malformed artifact API response accepted")
+
     # Workflow wiring exists (重复的账号失败推送步骤已删除).
     workflow = (ROOT / ".github/workflows/run.yml").read_text(encoding="utf-8")
     for needle in [
         "target_date:",
         "MIMOTION_DATE: ${{ inputs.target_date }}",
         "GITHUB_EVENT_NAME: ${{ github.event_name }}",
+        "GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}",
         "GITHUB_TOKEN: ${{ secrets.PAT }}",
         "if: failure()",
         "git diff --cached --quiet",
@@ -435,6 +528,14 @@ def main() -> int:
     ]:
         check(needle in workflow, f"workflow contains {needle!r}")
     check("账号刷步失败时推送 PushPlus" not in workflow, "duplicate account-failure push step removed")
+    for cron in ("'30 3,4,5,6 * * *'", "'53 6 * * *'", "'23 7 * * *'"):
+        check(f"- cron: {cron}" in workflow, f"run.yml contains fixed cron {cron}")
+    check("CRON_HOURS" not in workflow, "run.yml no longer rewrites schedule via CRON_HOURS")
+    cron_workflow = (ROOT / ".github/workflows/cron.yml").read_text(encoding="utf-8")
+    check("workflow_run:" not in cron_workflow and "cron_convert.sh" not in cron_workflow,
+          "Random Cron no longer auto-rewrites repository")
+    check("workflow_dispatch:" in cron_workflow and "'23 7 * * *'" in cron_workflow,
+          "Random Cron is manual-only and prints fixed schedule")
     publish_pos = workflow.index("name: Publish completion marker")
     persist_pos = workflow.index("name: persist tokens")
     check(publish_pos < persist_pos, "workflow publishes completion artifact before token persistence")
