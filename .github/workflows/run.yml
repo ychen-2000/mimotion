@@ -39,6 +39,7 @@ jobs:
             AES_KEY: ${{ secrets.AES_KEY }}
             MIMOTION_DATE: ${{ inputs.target_date }}
             GITHUB_EVENT_NAME: ${{ github.event_name }}
+            GITHUB_TOKEN: ${{ secrets.PAT }}
             CRON_HOURS: ${{ vars.CRON_HOURS }}
         run: |
           pip3 install requests pytz pycryptodome

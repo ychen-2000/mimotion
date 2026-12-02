@@ -1,0 +1,96 @@
+name: 兜底提醒
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: "提醒标题"
+        required: true
+        type: string
+      content:
+        description: "提醒内容"
+        required: true
+        type: string
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 发送 PushPlus 提醒
+        env:
+          CONFIG: ${{ secrets.CONFIG }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          NOTIFY_TITLE: ${{ inputs.title }}
+          NOTIFY_CONTENT: ${{ inputs.content }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          import urllib.request
+
+          def token_from_config(raw):
+              if not raw:
+                  return ""
+              try:
+                  data = json.loads(raw)
+              except json.JSONDecodeError:
+                  return ""
+
+              def walk(value):
+                  if isinstance(value, dict):
+                      for key in ("PUSH_PLUS_TOKEN", "PUSHPLUS_TOKEN", "push_plus_token", "pushplus_token"):
+                          candidate = value.get(key)
+                          if candidate is not None and str(candidate).strip():
+                              return str(candidate).strip()
+                      for nested in value.values():
+                          candidate = walk(nested)
+                          if candidate:
+                              return candidate
+                  elif isinstance(value, list):
+                      for nested in value:
+                          candidate = walk(nested)
+                          if candidate:
+                              return candidate
+                  return ""
+
+              return walk(data)
+
+          token = os.environ.get("PUSHPLUS_TOKEN", "").strip() or token_from_config(os.environ.get("CONFIG", ""))
+          if not token:
+              print("跳过：未找到 PushPlus token。")
+              raise SystemExit(0)
+
+          title = html.escape(os.environ.get("NOTIFY_TITLE", ""))
+          content = html.escape(os.environ.get("NOTIFY_CONTENT", "")).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+          payload = {
+              "token": token,
+              "title": title,
+              "content": content,
+              "template": "html",
+          }
+          request = urllib.request.Request(
+              "https://www.pushplus.plus/send",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  status = response.status
+                  text = response.read().decode("utf-8", errors="replace")
+              if status != 200:
+                  print("推送失败：HTTP {} {}".format(status, text))
+                  raise SystemExit(1)
+              result = json.loads(text)
+              if str(result.get("code")) != "200":
+                  print("推送失败：{}".format(text))
+                  raise SystemExit(1)
+              print("推送成功：{}".format(text))
+          except SystemExit:
+              raise
+          except Exception as exc:
+              print("推送失败：{}".format(exc))
+              raise SystemExit(1)
+          PY

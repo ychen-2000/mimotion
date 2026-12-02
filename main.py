@@ -1,7 +1,9 @@
 # -*- coding: utf8 -*-
 import math
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+import urllib.error
+import urllib.request
 import pytz
 import uuid
 
@@ -336,6 +338,94 @@ def persist_user_tokens():
         f.close()
 
 
+def _github_api_request(url, token, payload=None, timeout=20):
+    """用标准库调用 GitHub REST API；payload 不为 None 时发 POST，否则发 GET。"""
+    body = None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mimotion-crossday-check",
+    }
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=body, headers=headers,
+                                     method="POST" if payload is not None else "GET")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read().decode("utf-8", errors="replace")
+    return json.loads(raw) if raw else {}
+
+
+def check_previous_day_and_notify():
+    """仅 schedule 触发时，检查北京时间昨天是否有成功的 schedule run；没有则触发提醒。"""
+    if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "schedule":
+        print("跨天检查跳过：当前不是 schedule 触发")
+        return
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not token or not repo:
+        print("跨天检查跳过：缺少 GITHUB_TOKEN 或 GITHUB_REPOSITORY")
+        return
+
+    try:
+        bj_tz = timezone(timedelta(hours=8))
+        today = datetime.now(bj_tz).date()
+        yesterday = today - timedelta(days=1)
+        # 左闭右开区间：[昨天 00:00, 今天 00:00)
+        day_start = datetime(yesterday.year, yesterday.month, yesterday.day, tzinfo=bj_tz)
+        day_end = day_start + timedelta(days=1)
+
+        api_root = f"https://api.github.com/repos/{repo}/actions/workflows"
+        run_data = _github_api_request(
+            f"{api_root}/run.yml/runs?per_page=100", token, timeout=20
+        )
+        success_count = 0
+        for run in run_data.get("workflow_runs", []):
+            if run.get("event") != "schedule" or run.get("conclusion") != "success":
+                continue
+            created_at = run.get("created_at")
+            if not created_at:
+                continue
+            created = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(bj_tz)
+            if day_start <= created < day_end:
+                success_count += 1
+        if success_count > 0:
+            print(f"跨天检查：昨天（{yesterday}）有 {success_count} 次成功的 schedule run，无需提醒")
+            return
+
+        # 防重复：查 notify.yml 当天 run。当天只要有 workflow_dispatch 触发的 notify run，
+        # 或标题含"昨日未刷步"，就认为已经提醒过，避免同一天重复 dispatch。
+        notify_data = _github_api_request(
+            f"{api_root}/notify.yml/runs?per_page=100", token, timeout=20
+        )
+        for run in notify_data.get("workflow_runs", []):
+            created_at = run.get("created_at")
+            if not created_at:
+                continue
+            created = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(bj_tz)
+            if created.date() != today:
+                continue
+            title = str(run.get("display_title") or run.get("name") or "")
+            if run.get("event") == "workflow_dispatch" or "昨日未刷步" in title:
+                print(f"跨天检查：今天（{today}）已发过昨日未刷步提醒，跳过")
+                return
+
+        content = (
+            f"北京时间 {yesterday} 全天没有检测到成功的 schedule 刷步 run，"
+            f"可能是 GitHub Actions 定时任务未触发。请检查工作流运行情况并按需手动补刷。"
+        )
+        _github_api_request(
+            f"{api_root}/notify.yml/dispatches",
+            token,
+            payload={"ref": "master", "inputs": {"title": "mimotion 昨日未刷步", "content": content}},
+            timeout=20,
+        )
+        print(f"跨天检查：昨天（{yesterday}）无成功 schedule run，已触发提醒")
+    except Exception as exc:
+        print(f"跨天检查发生异常，已忽略：{exc}")
+
+
 if __name__ == "__main__":
     # 北京时间
     time_bj = get_beijing_time()
@@ -391,3 +481,9 @@ if __name__ == "__main__":
             use_concurrent = False
         # endregion
         execute()
+
+        # 跨天补漏检测（不能影响主刷步流程结果）
+        try:
+            check_previous_day_and_notify()
+        except Exception as e:
+            print(f"跨天补漏检测异常（已忽略）：{e}")

@@ -12,6 +12,7 @@ import types
 import datetime as _dt
 from datetime import datetime as _datetime, timedelta as _timedelta, timezone as _timezone
 from pathlib import Path
+from unittest import mock as _mock
 
 
 def _install_test_stubs() -> None:
@@ -163,12 +164,107 @@ def main() -> int:
     app.get_beijing_time = original_bjt
     os.environ.pop("GITHUB_EVENT_NAME", None)
 
+    # 跨天补漏检测：mock urllib，覆盖"昨天有成功 run / 无成功 run / 非 schedule"三场景。
+    FIXED_NOW = _datetime(2026, 12, 2, 12, 0, tzinfo=_timezone(_timedelta(hours=8)))
+
+    class _FakeResponse:
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return self._body
+
+    def _fake_urlopen_factory(run_runs, notify_runs):
+        calls = []
+
+        def _fake_urlopen(request, timeout=None):
+            calls.append(request)
+            url = request.full_url
+            assert request.get_header("Authorization") == "Bearer test-token"
+            assert request.get_header("Accept") == "application/vnd.github+json"
+            assert request.get_header("X-github-api-version") == "2022-11-28"
+            if "notify.yml/dispatches" in url:
+                body = json.loads(request.data.decode("utf-8"))
+                assert body["ref"] == "master"
+                assert body["inputs"]["title"] == "mimotion 昨日未刷步"
+                return _FakeResponse(b"{}")
+            if "notify.yml/runs" in url:
+                return _FakeResponse(json.dumps({"workflow_runs": notify_runs}).encode("utf-8"))
+            if "run.yml/runs" in url:
+                return _FakeResponse(json.dumps({"workflow_runs": run_runs}).encode("utf-8"))
+            raise AssertionError(f"unexpected URL: {url}")
+
+        return calls, _fake_urlopen
+
+    env_keys = ("GITHUB_EVENT_NAME", "GITHUB_TOKEN", "GITHUB_REPOSITORY")
+    old_env = {key: os.environ.get(key) for key in env_keys}
+    old_get_bjt = app.get_beijing_time
+    try:
+        app.get_beijing_time = lambda: FIXED_NOW
+        os.environ["GITHUB_REPOSITORY"] = "owner/repo"
+        os.environ["GITHUB_TOKEN"] = "test-token"
+
+        # 场景1：昨天有成功的 schedule run -> 不通知。
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        yesterday_success = [{
+            "event": "schedule",
+            "conclusion": "success",
+            "created_at": "2026-12-01T04:00:00Z",  # 北京 12:00
+        }]
+        calls, fake = _fake_urlopen_factory(yesterday_success, [])
+        with _mock.patch.object(app.urllib.request, "urlopen", fake):
+            app.check_previous_day_and_notify()
+        check(not any("notify.yml/dispatches" in r.full_url for r in calls),
+              "crossday: successful schedule run yesterday -> no notification")
+
+        # 场景2：昨天无成功 schedule run（前一天成功/当天失败都不算）-> 通知。
+        no_success = [
+            {"event": "schedule", "conclusion": "success", "created_at": "2026-11-30T04:00:00Z"},
+            {"event": "schedule", "conclusion": "failure", "created_at": "2026-12-01T04:00:00Z"},
+            {"event": "schedule", "conclusion": "success", "created_at": "2026-12-02T04:00:00Z"},
+        ]
+        calls, fake = _fake_urlopen_factory(no_success, [])
+        with _mock.patch.object(app.urllib.request, "urlopen", fake):
+            app.check_previous_day_and_notify()
+        check(sum("notify.yml/dispatches" in r.full_url for r in calls) == 1,
+              "crossday: no successful schedule run yesterday -> notification dispatched")
+
+        # 场景3：非 schedule 触发 -> 全部跳过，连 API 都不调。
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        calls, fake = _fake_urlopen_factory([], [])
+        with _mock.patch.object(app.urllib.request, "urlopen", fake):
+            app.check_previous_day_and_notify()
+        check(calls == [], "crossday: non-schedule event -> skipped without API calls")
+
+        # 防重复：今天 notify.yml 已有"昨日未刷步" run -> 不再 dispatch。
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        already = [{"display_title": "mimotion 昨日未刷步", "created_at": "2026-12-02T03:00:00Z"}]
+        calls, fake = _fake_urlopen_factory([], already)
+        with _mock.patch.object(app.urllib.request, "urlopen", fake):
+            app.check_previous_day_and_notify()
+        check(not any("notify.yml/dispatches" in r.full_url for r in calls),
+              "crossday: duplicate notice today -> skipped")
+    finally:
+        app.get_beijing_time = old_get_bjt
+        for key, value in old_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
     # Workflow wiring exists (重复的账号失败推送步骤已删除).
     workflow = (ROOT / ".github/workflows/run.yml").read_text(encoding="utf-8")
     for needle in [
         "target_date:",
         "MIMOTION_DATE: ${{ inputs.target_date }}",
         "GITHUB_EVENT_NAME: ${{ github.event_name }}",
+        "GITHUB_TOKEN: ${{ secrets.PAT }}",
         "if: failure()",
         "git diff --cached --quiet",
     ]:
