@@ -45,12 +45,50 @@ jobs:
           pip3 install requests pytz pycryptodome
           python3 main.py
 
+      - name: Resolve completion marker
+        id: completion
+        if: success()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import re
+
+          output_file = os.environ["GITHUB_OUTPUT"]
+          pattern = re.compile(r"^mimotion-complete-(\d{4}-\d{2}-\d{2})\.txt$")
+          candidates = []
+          for path in glob.glob(".mimotion-complete/mimotion-complete-*.txt"):
+              found = pattern.match(os.path.basename(path))
+              if found:
+                  candidates.append((found.group(1), path))
+          with open(output_file, "a", encoding="utf-8") as out:
+              if len(candidates) != 1:
+                  print("没有唯一的有效完成标记，跳过 completion artifact")
+                  raise SystemExit(0)
+              date, marker = candidates[0]
+              out.write(f"completion_date={date}\n")
+          print(f"完成标记：{marker}，artifact：mimotion-complete-{date}")
+          PY
+
+      - name: Publish completion marker
+        if: success() && steps.completion.outputs.completion_date != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: mimotion-complete-${{ steps.completion.outputs.completion_date }}
+          path: .mimotion-complete/mimotion-complete-${{ steps.completion.outputs.completion_date }}.txt
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 90
+
       - name: persist tokens
         if: always()
         run: |
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
-          git add .
+          if [ -f encrypted_tokens.data ]; then
+            git add encrypted_tokens.data
+          fi
           if git diff --cached --quiet; then
             echo "没有需要提交的 token 变更"
             exit 0

@@ -183,6 +183,12 @@ python3 scripts/backfill.py 2026-11-23..2026-11-27
 
 账号刷步失败不会让 `刷步数` 工作流失败，因此 `Random Cron` 仍可在本次执行成功后正常更新随机 cron。只有真正的运行故障（如 checkout、pip、Python 异常、token 提交失败等）才会触发工作流级别的失败提醒。
 
+### 17:00 本机兜底
+
+本机检查以 GitHub Actions 的 `mimotion-complete-YYYY-MM-DD` 凭证为准，不把中间时段的绿色运行记录当作达标。只有使用完整步数范围并且所有账号都提交成功才会生成凭证。没有凭证时等待 15 分钟复查；有任务仍在进行则不重复启动。补跑提交成功只表示 GitHub 已接受请求，达标仍以凭证为准。
+
+macOS 后台任务从 `~/Library/Application Support/mimotion/check_daily.py` 读取脚本，避免直接访问受隐私保护的 `Documents`。更新仓库脚本后需要重新复制到该位置。本机需要已登录并联网；若 GitHub Actions 或 GitHub API 不可用，不保证自动恢复。
+
 ### 六、感谢列表
 
 本项目基于 `https://github.com/xunichanghuan/mimotion(已被ban)`

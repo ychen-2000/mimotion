@@ -7,7 +7,7 @@
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/python3</string>
-        <string>/Users/quqi/Documents/项目/04-材料/04-内部培训整理/mimotion/scripts/check_daily.py</string>
+        <string>/Users/quqi/Library/Application Support/mimotion/check_daily.py</string>
         <string>--auto-recover</string>
     </array>
     <key>StartCalendarInterval</key>

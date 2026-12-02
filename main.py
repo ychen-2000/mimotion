@@ -35,18 +35,15 @@ def get_min_max_by_time(hour=None, minute=None):
     return int(time_rate * min_step), int(time_rate * max_step)
 
 
-def get_min_max_for_run():
+def get_min_max_for_run(full_range_run=False, final_scheduled_run=False):
     """手动执行（含补刷）与当天末次定时执行直接用完整步数范围；其余定时按时间比例。"""
     min_step = get_int_value_default(config, 'MIN_STEP', 18000)
     max_step = get_int_value_default(config, 'MAX_STEP', 25000)
-    event = os.environ.get("GITHUB_EVENT_NAME", "").strip()
-    manual = event == "workflow_dispatch"
-    final = is_final_scheduled_run(config)
-    if manual or final:
+    if full_range_run:
         # 手动补刷保底 9000 步，避免 CONFIG 里 MIN_STEP 配得过小
         min_step = max(min_step, 9000)
         max_step = max(max_step, min_step)
-        reason = "手动触发" if manual else "当天末次定时执行"
+        reason = "当天末次定时执行" if final_scheduled_run else "手动触发"
         print(f"{reason}：使用完整步数范围 {min_step}~{max_step}，不按当前时间比例折算")
         return min_step, max_step
     return get_min_max_by_time()
@@ -269,7 +266,7 @@ def run_single_account(total, idx, user_mi, passwd_mi):
     return exec_result
 
 
-def execute():
+def execute(full_range_run=False):
     user_list = users.split('#')
     passwd_list = passwords.split('#')
     exec_results = []
@@ -287,8 +284,7 @@ def execute():
                 if idx < total:
                     # 每个账号之间间隔一定时间请求一次，避免接口请求过于频繁导致异常
                     time.sleep(sleep_seconds)
-        if encrypt_support:
-            persist_user_tokens()
+        completion_marker_path = None
         success_count = 0
         push_results = []
         for result in exec_results:
@@ -300,6 +296,11 @@ def execute():
         push_util.push_results(push_results, summary, push_config)
         if total == 0 or success_count < total:
             print("::warning::存在执行失败的账号，已通过推送通知，但不中断工作流")
+        # 先落盘完成标记，再持久化 token；后续 git push 失败不能掩盖真实成功。
+        if total > 0 and success_count == total and full_range_run is True:
+            completion_marker_path = write_completion_marker(total, success_count)
+        if encrypt_support:
+            persist_user_tokens()
         with open("mimotion_result.json", "w", encoding="utf-8") as f:
             json.dump({
                 "success_count": success_count,
@@ -307,9 +308,32 @@ def execute():
                 "failed_count": total - success_count,
                 "failed": [r for r in push_results if r.get('success') is not True],
             }, f, ensure_ascii=False)
+        if completion_marker_path:
+            print(f"完成标记已写入：{completion_marker_path}")
     else:
         print(f"账号数长度[{len(user_list)}]和密码数长度[{len(passwd_list)}]不匹配，跳过执行")
         exit(1)
+
+
+def write_completion_marker(total, success_count):
+    """写入供 Action 上传的脱敏完成标记；只含北京日期和计数。"""
+    output_dir = ".mimotion-complete"
+    os.makedirs(output_dir, exist_ok=True)
+    target_date = os.environ.get("MIMOTION_DATE", "").strip()
+    if not target_date:
+        target_date = get_beijing_time().strftime("%Y-%m-%d")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", target_date):
+        raise ValueError(f"完成标记日期格式不正确：{target_date}")
+    marker_path = os.path.join(output_dir, f"mimotion-complete-{target_date}.txt")
+    content = (
+        f"date={target_date}\n"
+        f"total={int(total)}\n"
+        f"success_count={int(success_count)}\n"
+        f"failed_count={int(total) - int(success_count)}\n"
+    )
+    with open(marker_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return marker_path
 
 
 def prepare_user_tokens() -> dict:
@@ -357,8 +381,42 @@ def _github_api_request(url, token, payload=None, timeout=20):
     return json.loads(raw) if raw else {}
 
 
+def _parse_github_time(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone(timedelta(0)))
+    return parsed
+
+
+def _completion_artifact_exists(token, target_date, now):
+    """检查仓库中是否存在目标日期的完成 artifact；只有未过期且未删除才算达标。"""
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    expected_name = f"mimotion-complete-{target_date}"
+    artifacts_data = _github_api_request(
+        f"https://api.github.com/repos/{repo}/actions/artifacts?per_page=100",
+        token,
+        timeout=20,
+    )
+    for artifact in artifacts_data.get("artifacts", []):
+        if artifact.get("name") != expected_name:
+            continue
+        if artifact.get("expired") is True or artifact.get("deleted_at"):
+            continue
+        expires_at = _parse_github_time(artifact.get("expires_at"))
+        if expires_at is not None and expires_at <= now:
+            continue
+        return True
+    return False
+
+
 def check_previous_day_and_notify():
-    """仅 schedule 触发时，检查北京时间昨天是否有成功的 schedule run；没有则触发提醒。"""
+    """仅 schedule 触发时，以昨天完成 artifact 判断是否达标；缺失则触发提醒。"""
     if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "schedule":
         print("跨天检查跳过：当前不是 schedule 触发")
         return
@@ -370,65 +428,56 @@ def check_previous_day_and_notify():
 
     try:
         bj_tz = timezone(timedelta(hours=8))
-        today = datetime.now(bj_tz).date()
+        now = get_beijing_time()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=bj_tz)
+        else:
+            now = now.astimezone(bj_tz)
+        today = now.date()
         yesterday = today - timedelta(days=1)
-        # 左闭右开区间：[昨天 00:00, 今天 00:00)
-        day_start = datetime(yesterday.year, yesterday.month, yesterday.day, tzinfo=bj_tz)
-        day_end = day_start + timedelta(days=1)
 
         api_root = f"https://api.github.com/repos/{repo}/actions/workflows"
-        run_data = _github_api_request(
-            f"{api_root}/run.yml/runs?per_page=100", token, timeout=20
-        )
-        success_count = 0
-        for run in run_data.get("workflow_runs", []):
-            if run.get("event") != "schedule" or run.get("conclusion") != "success":
-                continue
-            created_at = run.get("created_at")
-            if not created_at:
-                continue
-            created = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(bj_tz)
-            if day_start <= created < day_end:
-                success_count += 1
-        if success_count > 0:
-            print(f"跨天检查：昨天（{yesterday}）有 {success_count} 次成功的 schedule run，无需提醒")
+        if _completion_artifact_exists(token, yesterday.isoformat(), now):
+            print(f"跨天检查：昨天（{yesterday}）已找到有效完成 artifact，无需提醒")
             return
 
-        # 防重复：查 notify.yml 当天 run。当天只要有 workflow_dispatch 触发的 notify run，
-        # 或标题含"昨日未刷步"，就认为已经提醒过，避免同一天重复 dispatch。
+        # 防重复：只认今天仍在成功/排队状态的同标题 notify run，避免重复 dispatch。
+        expected_title = f"mimotion 昨日达标未确认（{yesterday.isoformat()}）"
         notify_data = _github_api_request(
             f"{api_root}/notify.yml/runs?per_page=100", token, timeout=20
         )
         for run in notify_data.get("workflow_runs", []):
-            created_at = run.get("created_at")
-            if not created_at:
-                continue
-            created = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(bj_tz)
-            if created.date() != today:
+            created_at = _parse_github_time(run.get("created_at"))
+            if created_at is None or created_at.astimezone(bj_tz).date() != today:
                 continue
             title = str(run.get("display_title") or run.get("name") or "")
-            if run.get("event") == "workflow_dispatch" or "昨日未刷步" in title:
-                print(f"跨天检查：今天（{today}）已发过昨日未刷步提醒，跳过")
+            status = str(run.get("status") or "").lower()
+            conclusion = str(run.get("conclusion") or "").lower()
+            if title != expected_title:
+                continue
+            if conclusion == "success" or status in {"queued", "in_progress", "in-progress", "waiting", "pending", "requested"}:
+                print(f"跨天检查：今天（{today}）已有同标题提醒或待执行提醒，跳过")
                 return
 
         content = (
-            f"北京时间 {yesterday} 全天没有检测到成功的 schedule 刷步 run，"
-            f"可能是 GitHub Actions 定时任务未触发。请检查工作流运行情况并按需手动补刷。"
+            f"北京时间 {yesterday} 未找到有效完成 artifact（mimotion-complete-{yesterday.isoformat()}），"
+            f"可能有账号失败、完整执行未发生或 artifact 已过期。请检查工作流并按需手动补刷。"
         )
         _github_api_request(
             f"{api_root}/notify.yml/dispatches",
             token,
-            payload={"ref": "master", "inputs": {"title": "mimotion 昨日未刷步", "content": content}},
+            payload={"ref": "master", "inputs": {"title": expected_title, "content": content}},
             timeout=20,
         )
-        print(f"跨天检查：昨天（{yesterday}）无成功 schedule run，已触发提醒")
+        print(f"跨天检查：昨天（{yesterday}）无有效完成 artifact，已触发提醒")
     except Exception as exc:
         print(f"跨天检查发生异常，已忽略：{exc}")
 
 
 if __name__ == "__main__":
-    # 北京时间
+    # 北京时间与目标日期都在启动时固化，避免跨天时数据日期和完成标记不一致。
     time_bj = get_beijing_time()
+    os.environ["MIMOTION_DATE"] = zeppHelper.resolve_target_date()
     encrypt_support = False
     user_tokens = dict()
     if os.environ.__contains__("AES_KEY") is True:
@@ -454,6 +503,9 @@ if __name__ == "__main__":
             traceback.print_exc()
             exit(1)
         # 创建推送配置对象
+        event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+        final_scheduled_run = event_name == "schedule" and is_final_scheduled_run(config)
+        full_range_run = event_name == "workflow_dispatch" or final_scheduled_run
         push_config = push_util.PushConfig(
             push_plus_token=config.get('PUSH_PLUS_TOKEN'),
             push_plus_hour=config.get('PUSH_PLUS_HOUR'),
@@ -461,7 +513,7 @@ if __name__ == "__main__":
             push_wechat_webhook_key=config.get('PUSH_WECHAT_WEBHOOK_KEY'),
             telegram_bot_token=config.get('TELEGRAM_BOT_TOKEN'),
             telegram_chat_id=config.get('TELEGRAM_CHAT_ID'),
-            is_final_run=is_final_scheduled_run(config)
+            is_final_run=final_scheduled_run
         )
         sleep_seconds = config.get('SLEEP_GAP')
         if sleep_seconds is None or sleep_seconds == '':
@@ -472,7 +524,7 @@ if __name__ == "__main__":
         if users is None or passwords is None:
             print("未正确配置账号密码，无法执行")
             exit(1)
-        min_step, max_step = get_min_max_for_run()
+        min_step, max_step = get_min_max_for_run(full_range_run, final_scheduled_run)
         use_concurrent = config.get('USE_CONCURRENT')
         if use_concurrent is not None and use_concurrent == 'True':
             use_concurrent = True
@@ -480,7 +532,7 @@ if __name__ == "__main__":
             print(f"多账号执行间隔：{sleep_seconds}")
             use_concurrent = False
         # endregion
-        execute()
+        execute(full_range_run)
 
         # 跨天补漏检测（不能影响主刷步流程结果）
         try:
