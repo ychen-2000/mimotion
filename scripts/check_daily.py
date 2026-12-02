@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""检查北京时间当天是否已有成功的定时刷步 run，没有则触发 notify.yml 推送提醒。"""
+"""检查北京时间当天是否已有成功的定时刷步 run，没有则触发通知，可选延迟复查后自动补跑。"""
 
 import argparse
 import datetime
@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Optional
 
 BEIJING_TZ = datetime.timezone(datetime.timedelta(hours=8))
@@ -35,7 +36,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="只打印将要执行的操作，不真正触发通知",
+        help="只打印将要执行的操作，不真正触发 workflow",
     )
     parser.add_argument(
         "--date",
@@ -46,7 +47,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="即使今天已有成功 run 也强制触发通知",
+        help="即使今天已有成功 run 也强制执行后续动作",
+    )
+    parser.add_argument(
+        "--auto-recover",
+        action="store_true",
+        help="开启延迟复查后自动补跑模式（默认只提醒不补跑）",
+    )
+    parser.add_argument(
+        "--recheck-delay",
+        type=int,
+        default=900,
+        metavar="SECONDS",
+        help="首次检查无成功 run 后等待多少秒复查（默认 900）",
     )
     return parser.parse_args(argv)
 
@@ -99,10 +112,10 @@ def parse_json_stream(text: str) -> List[Dict[str, Any]]:
     return items
 
 
-def get_runs(repo: str) -> List[Dict[str, Any]]:
-    endpoint = "repos/{}/actions/workflows/{}/runs?per_page=100".format(repo, RUN_WORKFLOW)
-    jq = ".workflow_runs[] | {id, event, conclusion, created_at, run_started_at}"
-    log("正在查询 run.yml 最近 100 条运行记录...")
+def get_runs(repo: str, workflow: str) -> List[Dict[str, Any]]:
+    endpoint = "repos/{}/actions/workflows/{}/runs?per_page=100".format(repo, workflow)
+    jq = ".workflow_runs[] | {id, event, conclusion, created_at, run_started_at, display_title}"
+    log("正在查询 {} 最近 100 条运行记录...".format(workflow))
     try:
         proc = subprocess.run(
             ["gh", "api", endpoint, "--jq", jq],
@@ -138,6 +151,13 @@ def parse_created_at(value: Any) -> Optional[datetime.datetime]:
     return dt.astimezone(BEIJING_TZ)
 
 
+def is_scheduled_success(run: Dict[str, Any], day_start: datetime.datetime) -> bool:
+    if run.get("event") != "schedule" or run.get("conclusion") != "success":
+        return False
+    created = parse_created_at(run.get("created_at"))
+    return created is not None and created >= day_start
+
+
 def build_content(check_day: datetime.date, repo: str) -> str:
     actions_url = "https://github.com/{}/actions/workflows/{}".format(repo, RUN_WORKFLOW)
     return (
@@ -148,9 +168,152 @@ def build_content(check_day: datetime.date, repo: str) -> str:
     ).format(check_day.isoformat(), actions_url)
 
 
+def build_recovered_title(check_day: datetime.date) -> str:
+    return "mimotion 已自动补跑（{}）".format(check_day.isoformat())
+
+
+def build_recovered_content(check_day: datetime.date, repo: str) -> str:
+    actions_url = "https://github.com/{}/actions/workflows/{}".format(repo, RUN_WORKFLOW)
+    return (
+        "日期：{}（北京时间）\n"
+        "说明：检测到当天无成功的定时执行，已自动补跑。\n"
+        "run.yml 链接：{}"
+    ).format(check_day.isoformat(), actions_url)
+
+
+def has_auto_recover_notification(
+    notify_runs: List[Dict[str, Any]], check_day: datetime.date
+) -> bool:
+    for run in notify_runs:
+        title = str(run.get("display_title") or "")
+        if "已自动补跑" not in title:
+            continue
+        created = parse_created_at(run.get("created_at"))
+        if created is not None and created.date() == check_day:
+            return True
+    return False
+
+
+def run_command(cmd: List[str], error_message: str) -> int:
+    log("将执行：{}".format(shlex.join(cmd)))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return fail("{} 超时（60 秒）。".format(error_message))
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        return fail(
+            "{}：{}".format(
+                error_message,
+                detail or "returncode={}".format(proc.returncode),
+            )
+        )
+    return 0
+
+
+def trigger_notify(
+    repo: str, title: str, content: str, dry_run: bool, dry_label: str
+) -> int:
+    cmd = [
+        "gh", "workflow", "run", NOTIFY_WORKFLOW,
+        "-R", repo,
+        "-f", "title={}".format(title),
+        "-f", "content={}".format(content),
+    ]
+    if dry_run:
+        log("[dry-run] {}：{}".format(dry_label, shlex.join(cmd)))
+        log("[dry-run] 通知内容：{}".format(content.replace("\n", " / ")))
+        return 0
+    log("正在触发 notify.yml 推送提醒...")
+    return run_command(cmd, "触发 notify.yml 失败")
+
+
+def auto_recover(
+    repo: str,
+    check_day: datetime.date,
+    day_start: datetime.datetime,
+    recheck_delay: int,
+    dry_run: bool,
+    forced: bool,
+) -> int:
+    try:
+        runs = get_runs(repo, RUN_WORKFLOW)
+    except RuntimeError as exc:
+        return fail(str(exc))
+
+    matched = [run for run in runs if is_scheduled_success(run, day_start)]
+    if matched and not forced:
+        ids = ", ".join(str(run.get("id")) for run in matched[:3])
+        suffix = " 等" if len(matched) > 3 else ""
+        log("今天已有成功定时 run（id={}{}），无需补跑。".format(ids, suffix))
+        return 0
+
+    if forced:
+        log("已指定 --force，忽略已有成功 run，继续延迟复查流程。")
+
+    if dry_run:
+        log("[dry-run] 将等待 {} 秒后复查（实际不会 sleep）。".format(recheck_delay))
+    else:
+        log("首次检查未发现成功 run，等待 {} 秒后复查。".format(recheck_delay))
+        time.sleep(recheck_delay)
+
+    log("正在复查 {} 是否有成功定时 run...".format(check_day.isoformat()))
+    try:
+        recheck_runs = get_runs(repo, RUN_WORKFLOW)
+    except RuntimeError as exc:
+        return fail(str(exc))
+    recheck_matched = [run for run in recheck_runs if is_scheduled_success(run, day_start)]
+    if recheck_matched and not forced:
+        ids = ", ".join(str(run.get("id")) for run in recheck_matched[:3])
+        suffix = " 等" if len(recheck_matched) > 3 else ""
+        log("复查发现成功 run（id={}{}），说明只是延迟执行，无需补跑。".format(ids, suffix))
+        return 0
+    if recheck_matched and forced:
+        log("复查发现成功 run（id={}），但已指定 --force，继续补跑流程。".format(
+            recheck_matched[0].get("id")
+        ))
+    else:
+        log("复查仍无成功 run，准备补跑。")
+
+    try:
+        notify_runs = get_runs(repo, NOTIFY_WORKFLOW)
+    except RuntimeError as exc:
+        return fail(str(exc))
+    if has_auto_recover_notification(notify_runs, check_day) and not forced:
+        log("今天已有“已自动补跑”通知，跳过补跑以避免重复触发。")
+        return 0
+
+    run_cmd = [
+        "gh", "workflow", "run", RUN_WORKFLOW,
+        "-R", repo,
+        "-f", "target_date={}".format(check_day.isoformat()),
+    ]
+    if dry_run:
+        log("[dry-run] 将触发当天补跑：{}".format(shlex.join(run_cmd)))
+    else:
+        log("正在触发 run.yml 补跑当天刷步...")
+        code = run_command(run_cmd, "触发 run.yml 补跑失败")
+        if code:
+            return code
+        log("run.yml 补跑已触发。")
+
+    title = build_recovered_title(check_day)
+    content = build_recovered_content(check_day, repo)
+    return trigger_notify(
+        repo,
+        title,
+        content,
+        dry_run,
+        "将推送已自动补跑通知",
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO
+
+    if args.recheck_delay < 0:
+        return fail("--recheck-delay 不能为负数。")
 
     try:
         check_day = resolve_date(args.check_date)
@@ -165,20 +328,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     log("检查日期：{}（北京时间）".format(check_day.isoformat()))
     log("仓库：{}".format(repo))
 
+    if args.auto_recover:
+        return auto_recover(
+            repo,
+            check_day,
+            day_start,
+            args.recheck_delay,
+            args.dry_run,
+            args.force,
+        )
+
+    # 原有行为：真实查询当天是否有成功的定时 run，dry-run 只影响是否真正触发通知。
     try:
-        runs = get_runs(repo)
+        runs = get_runs(repo, RUN_WORKFLOW)
     except RuntimeError as exc:
         return fail(str(exc))
 
-    matched = []
-    for run in runs:
-        if run.get("event") != "schedule" or run.get("conclusion") != "success":
-            continue
-        created = parse_created_at(run.get("created_at"))
-        if created is None or created < day_start:
-            continue
-        matched.append(run)
-
+    matched = [run for run in runs if is_scheduled_success(run, day_start)]
     if matched and not args.force:
         ids = ", ".join(str(run.get("id")) for run in matched[:3])
         suffix = " 等" if len(matched) > 3 else ""
@@ -191,31 +357,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         log("今天没有成功的定时刷步 run，准备触发通知。")
 
     content = build_content(check_day, repo)
-    cmd = [
-        "gh", "workflow", "run", NOTIFY_WORKFLOW,
-        "-R", repo,
-        "-f", "title=mimotion 今日未刷步",
-        "-f", "content={}".format(content),
-    ]
-
-    if args.dry_run:
-        log("[dry-run] 将执行：{}".format(shlex.join(cmd)))
-        log("[dry-run] 通知内容：{}".format(content.replace("\n", " / ")))
-        return 0
-
-    log("正在触发 notify.yml 推送提醒...")
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except subprocess.TimeoutExpired:
-        return fail("触发 notify.yml 超时（60 秒）。")
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        return fail(
-            "触发 notify.yml 失败：{}".format(detail or "returncode={}".format(proc.returncode))
-        )
-
-    log("通知已触发（notify.yml）。")
-    return 0
+    return trigger_notify(
+        repo,
+        "mimotion 今日未刷步",
+        content,
+        args.dry_run,
+        "将执行",
+    )
 
 
 if __name__ == "__main__":
