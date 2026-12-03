@@ -25,6 +25,7 @@ DEFAULT_REPO = "ychen-2000/mimotion"
 RUN_WORKFLOW = "run.yml"
 NOTIFY_WORKFLOW = "notify.yml"
 LOG_PREFIX = "[check_daily]"
+LOCAL_MODE_ENV = "MIMOTION_LOCAL_CHECK"
 
 ARTIFACT_PREFIX = "mimotion-complete-"
 PENDING_STATUSES = frozenset(["queued", "in_progress", "waiting", "pending", "requested"])
@@ -33,6 +34,14 @@ ACTIVE_STATUSES = PENDING_STATUSES | frozenset(["waiting_for_approval"])
 # 未指定 --date 的定时调用若跨过北京时间午夜，继续使用启动当天会有风险：
 # 云端标记、补跑日期和去重键都可能指向已经过去的日期。此时只提示，不改日期、不派发。
 PENDING_STATUS_FALLBACK = "unknown"
+
+# 本地 21:30 模式：云端 20:00 完整槽位早已过去，因此首次检查不需要再等 15 分钟。
+# 提交补跑后只在一个有界窗口内低频复查，不把“已接受请求”误报为“已完成”。
+LOCAL_CONFIRM_WINDOW_SECONDS = 20 * 60
+LOCAL_RECHECK_INTERVAL_SECONDS = 45
+GH_AUTH_TIMEOUT_SECONDS = 30
+GH_API_TIMEOUT_SECONDS = 60
+GH_COMMAND_TIMEOUT_SECONDS = 60
 
 
 def log(message: str) -> None:
@@ -90,7 +99,33 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         metavar="PATH",
         help="本地补跑去重状态文件（默认 ~/.mimotion/check_daily_dispatch.json）",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help=(
+            "本机 21:30 检查模式：桌面通知网络/失败，缺失且无在途任务时只提交一次补跑，"
+            "随后在有界窗口内复查完成标记"
+        ),
+    )
+    parser.add_argument(
+        "--confirm-timeout",
+        type=int,
+        default=LOCAL_CONFIRM_WINDOW_SECONDS,
+        metavar="SECONDS",
+        help="本地模式提交补跑后的最长确认窗口（默认 1200 秒）",
+    )
+    parser.add_argument(
+        "--local-recheck-interval",
+        type=int,
+        default=LOCAL_RECHECK_INTERVAL_SECONDS,
+        metavar="SECONDS",
+        help="本地模式提交补跑后的复查间隔（默认 45 秒）",
+    )
+    args = parser.parse_args(argv)
+    env_local = str(os.environ.get(LOCAL_MODE_ENV) or "").strip().lower()
+    if env_local in {"1", "true", "yes", "on"}:
+        args.local = True
+    return args
 
 
 def now_beijing() -> datetime.datetime:
@@ -118,7 +153,7 @@ def check_gh() -> int:
             ["gh", "auth", "status"],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=GH_AUTH_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return fail("gh auth status 超时，请检查 GitHub CLI 状态。", 2)
@@ -149,7 +184,7 @@ def parse_json_stream(text: str) -> List[Dict[str, Any]]:
     return items
 
 
-def gh_api(endpoint: str, jq: str, timeout: int = 60) -> List[Dict[str, Any]]:
+def gh_api(endpoint: str, jq: str, timeout: int = GH_API_TIMEOUT_SECONDS) -> List[Dict[str, Any]]:
     # repo 和 workflow 由调用方构造并校验；这里只传固定参数，不使用 shell。
     try:
         proc = subprocess.run(
@@ -293,21 +328,26 @@ def has_auto_recover_notification(
     return False
 
 
-def run_command(cmd: List[str], error_message: str) -> int:
+def run_command(cmd: List[str], error_message: str,
+                quiet: bool = False) -> Tuple[int, str]:
+    """执行命令并返回 (退出码, 失败详情)；quiet 时由调用方统一打印错误。"""
     log("将执行：{}".format(shlex.join(cmd)))
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=GH_COMMAND_TIMEOUT_SECONDS
+        )
     except subprocess.TimeoutExpired:
-        return fail("{} 超时（60 秒）。".format(error_message))
+        detail = "超时（{} 秒）".format(GH_COMMAND_TIMEOUT_SECONDS)
+        if not quiet:
+            fail("{} {}".format(error_message, detail))
+        return 1, detail
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
-        return fail(
-            "{}：{}".format(
-                error_message,
-                detail or "returncode={}".format(proc.returncode),
-            )
-        )
-    return 0
+        detail = detail or "returncode={}".format(proc.returncode)
+        if not quiet:
+            fail("{}：{}".format(error_message, detail))
+        return proc.returncode, detail
+    return 0, ""
 
 
 def trigger_notify(
@@ -324,7 +364,8 @@ def trigger_notify(
         log("[dry-run] 通知内容：{}".format(content.replace("\n", " / ")))
         return 0
     log("正在触发 notify.yml 推送提醒...")
-    return run_command(cmd, "触发 notify.yml 失败")
+    code, _ = run_command(cmd, "触发 notify.yml 失败")
+    return code
 
 
 def default_state_file() -> str:
@@ -390,7 +431,63 @@ def mark_dispatched(path: str, state: Dict[str, Any], check_day: datetime.date,
     return True
 
 
+def describe_gh_error(error: BaseException) -> str:
+    """区分 gh 网络/API/认证错误；超时不武断判为凭据失效。"""
+    text = str(error).strip()
+    lowered = text.lower()
+    if any(token in lowered for token in ("timed out", "timeout", "超时")):
+        return "GitHub 查询超时（可能是网络或 API 响应慢）：{}".format(text)
+    if any(token in lowered for token in ("network", "dns", "connection", "tls", "ssl")):
+        return "GitHub 网络连接异常：{}".format(text)
+    if any(token in lowered for token in (
+        "unauthorized", "authentication", "bad credentials", "not logged in", "auth"
+    )):
+        return "GitHub 认证失败：{}".format(text)
+    return "GitHub API 返回错误：{}".format(text)
+
+
+def desktop_notify(title: str, message: str, dry_run: bool) -> bool:
+    """用 osascript argv 传参，避免把通知内容拼进 AppleScript 源码。"""
+    if dry_run:
+        log("[dry-run] 不发送桌面通知：{} / {}".format(title, message.replace("\n", " / ")))
+        return True
+    if sys.platform != "darwin":
+        warn("非 macOS 环境，跳过桌面通知：{} / {}".format(title, message))
+        return False
+    if shutil.which("osascript") is None:
+        warn("未找到 osascript，无法发送桌面通知：{} / {}".format(title, message))
+        return False
+    script = 'on run argv\n' \
+             '    display notification (item 2 of argv) with title (item 1 of argv)\n' \
+             'end run'
+    cmd = ["/usr/bin/osascript", "-e", script, "--", title, message]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warn("发送桌面通知失败：{}".format(exc))
+        return False
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        warn("发送桌面通知失败：{}".format(detail or "returncode={}".format(proc.returncode)))
+        return False
+    return True
+
+
+def notify_network_error(repo: str, check_day: datetime.date,
+                         error: BaseException, dry_run: bool) -> None:
+    detail = describe_gh_error(error)
+    desktop_notify(
+        "mimotion 本地检查遇到网络/GitHub 问题",
+        "{}；日期 {}，仓库 {}。未派发、未判定成功。".format(
+            detail, check_day.isoformat(), repo
+        ),
+        dry_run,
+    )
+
+
 def wait_seconds(seconds: int, dry_run: bool, reason: str) -> None:
+    if seconds <= 0:
+        return
     if dry_run:
         log("[dry-run] 不等待（{}）：{} 秒。".format(reason, seconds))
     else:
@@ -487,7 +584,7 @@ def auto_recover(
         log("[dry-run] 将提交当天补跑请求：{}".format(shlex.join(run_cmd)))
     else:
         log("正在提交 run.yml 补跑当天刷步...")
-        code = run_command(run_cmd, "提交 run.yml 补跑失败")
+        code, _ = run_command(run_cmd, "提交 run.yml 补跑失败")
         if code:
             return code
         # API 接受请求只代表“已提交补跑”，成功与否只看完成标记。
@@ -502,15 +599,177 @@ def auto_recover(
     )
 
 
+def local_check_args(args: argparse.Namespace) -> argparse.Namespace:
+    """本地模式不等待 15 分钟；仍保留两次 artifact 查询，避免只看一次就误判。"""
+    args.auto_recover = True
+    args.recheck_delay = 0
+    return args
+
+
+def run_local_check(args: argparse.Namespace, repo: str, check_day: datetime.date,
+                    day_start: datetime.datetime, day_end: datetime.datetime) -> int:
+    """21:30 本机检查：查标记 → 无标记只在无在途任务时提交一次 → 有界复查。"""
+    dry_run = args.dry_run
+    confirm_timeout = max(0, args.confirm_timeout - args.recheck_delay)
+    interval = args.local_recheck_interval
+    max_attempts = 1 + (confirm_timeout // max(1, interval)) + 1
+
+    def marker_ok(phase: str) -> bool:
+        has_marker, _ = artifact_status(repo, check_day)
+        if has_marker:
+            log("{}{} 的完成标记有效，判定当天已完成。".format(phase, check_day.isoformat()))
+            return True
+        return False
+
+    def pending() -> List[Dict[str, Any]]:
+        found = get_pending_runs(repo, RUN_WORKFLOW, day_start, day_end)
+        return [run for run in found if not args.force]
+
+    try:
+        log("本地模式首次检查 {} 的完成标记...".format(check_day.isoformat()))
+        if marker_ok(""):
+            return 0
+        # 即使 recheck-delay=0，也保留第二次 artifact 查询确认，不给单次查询误判机会。
+        wait_seconds(args.recheck_delay, dry_run, "复查完成标记")
+        if marker_ok("复查："):
+            return 0
+        in_flight = pending()
+    except RuntimeError as exc:
+        notify_network_error(repo, check_day, exc, dry_run)
+        return fail(describe_gh_error(exc))
+
+    if in_flight:
+        ids = [str(run.get("id")) for run in in_flight if run.get("id") is not None]
+        detail = "run id：{}".format(", ".join(ids[:3]) or "未知")
+        warn("{} 已有在途任务（{}），本次不重复派发。".format(check_day.isoformat(), detail))
+        desktop_notify(
+            "mimotion 已有任务在途",
+            "{}；已等待首轮复查仍未确认完成标记，本次不重复派发。请留意后续桌面通知。".format(
+                detail
+            ),
+            dry_run,
+        )
+        return wait_for_marker(
+            repo, check_day, confirm_timeout, interval, max_attempts, dry_run,
+            "在途任务", None,
+        )
+
+    state_path = args.state_file or default_state_file()
+    state = load_state(state_path)
+    if has_dispatched(state, check_day) and not args.force:
+        log("本地状态显示 {} 已提交过补跑，本次不重复派发。".format(check_day.isoformat()))
+        return wait_for_marker(
+            repo, check_day, confirm_timeout, interval, max_attempts, dry_run,
+            "先前已提交的补跑", None,
+        )
+
+    if not args.force and not mark_dispatched(state_path, state, check_day, dry_run):
+        if dry_run:
+            log("[dry-run] 跳过状态写入，继续打印将执行的补跑命令。")
+        else:
+            message = "无法写入补跑去重状态，已取消派发，避免重复提交。"
+            warn(message)
+            desktop_notify(
+                "mimotion 本地检查失败",
+                "{} 日期 {}。".format(message, check_day.isoformat()),
+                dry_run,
+            )
+            return fail(message)
+
+    run_cmd = [
+        "gh", "workflow", "run", RUN_WORKFLOW,
+        "-R", repo,
+        "-f", "target_date={}".format(check_day.isoformat()),
+        "-f", "recovery=true",
+    ]
+    if dry_run:
+        log("[dry-run] 将提交当天补跑请求：{}".format(shlex.join(run_cmd)))
+    else:
+        log("正在提交带 recovery=true 的 run.yml 补跑当天刷步...")
+        code, detail = run_command(run_cmd, "提交 run.yml 补跑失败", quiet=True)
+        if code:
+            message = "提交补跑失败（退出码 {}：{}），未确认完成标记。".format(code, detail)
+            warn("提交 run.yml 补跑失败：{}".format(detail))
+            desktop_notify(
+                "mimotion 本地检查失败",
+                "{} 日期 {}，仓库 {}。".format(message, check_day.isoformat(), repo),
+                dry_run,
+            )
+            return code
+        log("补跑请求已被 GitHub 接受；这不等于成功，继续在有界窗口内复查完成标记。")
+
+    return wait_for_marker(
+        repo, check_day, confirm_timeout, interval, max_attempts, dry_run,
+        "新提交的补跑", run_cmd,
+    )
+
+
+def wait_for_marker(repo: str, check_day: datetime.date, confirm_timeout: int,
+                    interval: int, max_attempts: int, dry_run: bool, context: str,
+                    run_cmd: Optional[List[str]]) -> int:
+    """有界复查；只在完成标记出现时宣告成功，否则明确提示未确认。"""
+    artifact_name = expected_artifact_name(check_day)
+    if confirm_timeout <= 0:
+        subject = "mimotion 补跑未在时限内确认"
+        detail = (
+            "日期 {}，仓库 {}；{} 的确认窗口为 0 秒，未在提交后立即发现完成标记 {}。"
+            "补跑请求（含 recovery=true）可能已被接受，但不能据此判定成功；"
+            "请检查 Actions 与网络。"
+        ).format(check_day.isoformat(), repo, context, artifact_name)
+        if run_cmd:
+            detail += " 派发命令：{}".format(shlex.join(run_cmd))
+        warn(detail)
+        desktop_notify(subject, detail, dry_run)
+        return 1
+
+    for attempt in range(1, max_attempts + 1):
+        if attempt > 1:
+            wait_seconds(interval, dry_run, "复查完成标记")
+        try:
+            has_marker, _ = artifact_status(repo, check_day)
+        except RuntimeError as exc:
+            notify_network_error(repo, check_day, exc, dry_run)
+            return fail(describe_gh_error(exc))
+        if has_marker:
+            log("{} 的完成标记已确认，判定当天已完成。".format(check_day.isoformat()))
+            return 0
+
+    subject = "mimotion 补跑未在时限内确认"
+    detail = (
+        "日期 {}，仓库 {}；{} 已检查 {} 次仍未发现完成标记 {}。"
+        "补跑请求（含 recovery=true）可能已被接受，但不能据此判定成功；"
+        "请检查 Actions 与网络。"
+    ).format(
+        check_day.isoformat(), repo, context, max_attempts, artifact_name
+    )
+    if run_cmd:
+        detail += " 派发命令：{}".format(shlex.join(run_cmd))
+    warn(detail)
+    desktop_notify(subject, detail, dry_run)
+    return 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO
 
     if args.recheck_delay < 0:
         return fail("--recheck-delay 不能为负数。")
+    if args.local:
+        args = local_check_args(args)
+        if args.local_recheck_interval > args.confirm_timeout and args.confirm_timeout > 0:
+            args.local_recheck_interval = args.confirm_timeout
+    if args.confirm_timeout < 0:
+        return fail("--confirm-timeout 不能为负数。")
+    if args.local_recheck_interval <= 0:
+        return fail("--local-recheck-interval 必须大于 0。")
 
     initial_day = now_beijing().date()
     forced_date = bool(args.check_date)
+    if args.local and not forced_date:
+        # 定时任务的本地时区可能不是北京时间；显式换算到北京时间当天，避免查错日期。
+        args.check_date = initial_day.isoformat()
+        forced_date = True
     try:
         check_day = resolve_date(args.check_date)
     except ValueError as exc:
@@ -518,6 +777,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     code = check_gh()
     if code:
+        if args.local:
+            desktop_notify(
+                "mimotion 本地检查失败",
+                "gh 预检失败（退出码 {}；可能是未安装、未登录或网络问题），日期 {}。"
+                "未派发，详情见日志。".format(code, check_day.isoformat()),
+                args.dry_run,
+            )
         return code
 
     # 未指定 --date 的调用若跨日，立刻停止：不能混用两个日期的标记、补跑参数和去重键。
@@ -551,6 +817,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     day_end = day_start + datetime.timedelta(days=1)
     log("检查日期：{}（北京时间）".format(check_day.isoformat()))
     log("仓库：{}".format(repo))
+
+    if args.local:
+        return run_local_check(args, repo, check_day, day_start, day_end)
 
     if args.auto_recover:
         state_path = args.state_file or default_state_file()

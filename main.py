@@ -50,10 +50,12 @@ def get_min_max_for_run(full_range_run=False, final_scheduled_run=False):
     return get_min_max_by_time()
 
 
-PARTIAL_SCHEDULE_CRON = '30 3,4,5,6 * * *'
-LATE_PARTIAL_SCHEDULE_CRON = '53 6 * * *'
-FINAL_SCHEDULE_CRON = '23 7 * * *'
-FINAL_START_BJ = _dt_time(15, 23)
+PARTIAL_SCHEDULE_CRON = '30 0,1,18,20,22 * * *'
+LATE_PARTIAL_SCHEDULE_CRON = '30 1 * * *'
+FINAL_SCHEDULE_CRON = '23 2 * * *'
+CLOUD_SCHEDULE_CRON = '0 12 * * *'
+LEGACY_PARTIAL_SCHEDULE_CRONS = ('30 3,4,5,6 * * *', '53 6 * * *', '23 7 * * *')
+FINAL_START_BJ = _dt_time(10, 23)
 
 
 def get_scheduled_cron():
@@ -61,6 +63,18 @@ def get_scheduled_cron():
     if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "schedule":
         return ""
     return os.environ.get("GITHUB_EVENT_SCHEDULE", "").strip()
+
+
+def get_scheduled_run_kind():
+    """按事件 cron 字面量判定运行类型，调度延迟或实际时钟都不改变身份。"""
+    if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "schedule":
+        return "manual"
+    schedule_cron = get_scheduled_cron()
+    if schedule_cron == CLOUD_SCHEDULE_CRON:
+        return "cloud"
+    if schedule_cron == FINAL_SCHEDULE_CRON:
+        return "final"
+    return "partial"
 
 
 def is_final_scheduled_run(_config=None):
@@ -71,9 +85,17 @@ def is_final_scheduled_run(_config=None):
     return result
 
 
+def is_cloud_scheduled_run():
+    """20:00 云端核对/恢复专用身份，不参与任何账号提交。"""
+    schedule_cron = get_scheduled_cron()
+    result = schedule_cron == CLOUD_SCHEDULE_CRON
+    print(f"云端核对判断：事件 cron={schedule_cron!r}，云端核对={CLOUD_SCHEDULE_CRON!r}，是否云端核对：{result}")
+    return result
+
+
 def is_partial_scheduled_run():
-    """所有非末次的 schedule 身份都按中间槽位处理，未知 cron 也先预检。"""
-    return os.environ.get("GITHUB_EVENT_NAME", "").strip() == "schedule" and not is_final_scheduled_run()
+    """除末次与云端核对外，schedule 身份按中间槽位处理；未知 cron 也先预检。"""
+    return get_scheduled_run_kind() == "partial"
 
 
 # 虚拟ip地址
@@ -297,6 +319,7 @@ def execute(full_range_run=False):
             }, f, ensure_ascii=False)
         if completion_marker_path:
             print(f"完成标记已写入：{completion_marker_path}")
+        return total, success_count, completion_marker_path
     else:
         print(f"账号数长度[{len(user_list)}]和密码数长度[{len(passwd_list)}]不匹配，跳过执行")
         exit(1)
@@ -412,7 +435,7 @@ def should_skip_partial_run(token, target_date, now):
     if now.tzinfo is None:
         now = now.astimezone(pytz.timezone('Asia/Shanghai'))
     if now.time() >= FINAL_START_BJ:
-        return True, "reached-final-slot-start-15:23-bj"
+        return True, "reached-final-slot-start-10:23-bj"
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
     if not token or not repo:
         return True, "missing-github-token-or-repository-cannot-verify-completion"
@@ -424,6 +447,41 @@ def should_skip_partial_run(token, target_date, now):
     if artifact_found:
         return True, "target-date-completion-artifact-exists"
     return False, "no-completion-artifact-and-before-final-slot-start"
+
+
+def _dispatch_notify(title, content):
+    """复用 notify.yml 发提醒；token/repo 缺失时只记录，不改变主流程。"""
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not token or not repo:
+        print("提醒触发跳过：缺少 GITHUB_TOKEN 或 GITHUB_REPOSITORY")
+        return
+    try:
+        _github_api_request(
+            f"https://api.github.com/repos/{repo}/actions/workflows/notify.yml/dispatches",
+            token,
+            payload={"ref": "master", "inputs": {"title": title, "content": content}},
+            timeout=20,
+        )
+        print(f"提醒已触发：{title}")
+    except Exception as exc:
+        print(f"提醒触发失败（已忽略）：{exc}")
+
+
+def recovery_is_needed(token, target_date, now):
+    """兜底在并发队列中真正启动后再次核对凭证；查询失败绝不写入。"""
+    if not token or not os.environ.get("GITHUB_REPOSITORY", "").strip():
+        raise RuntimeError("兜底缺少 GitHub 鉴权或仓库信息，无法确认完成凭证")
+    return not _completion_artifact_exists(token, target_date, now)
+
+
+def notify_cloud_recovery(target_date, result):
+    total, _, marker_path = result
+    if marker_path:
+        _dispatch_notify(
+            f"mimotion 云端恢复完成（{target_date}）",
+            f"20:00 云端兜底确认全部 {total} 个账号提交成功；完成凭证已生成并待工作流上传。",
+        )
 
 
 def check_previous_day_and_notify():
@@ -490,13 +548,29 @@ if __name__ == "__main__":
     time_bj = get_beijing_time()
     target_date = zeppHelper.resolve_target_date()
     os.environ["MIMOTION_DATE"] = target_date
-    skip_partial, skip_reason = should_skip_partial_run(
-        os.environ.get("GITHUB_TOKEN", "").strip(), target_date, time_bj
-    )
-    if skip_partial:
-        print(f"中间槽位跳过任何账号提交，原因：{skip_reason}")
+    print(f"本次运行身份：{get_scheduled_run_kind()}，事件 cron={get_scheduled_cron()!r}")
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+    cloud_recovery = is_cloud_scheduled_run()
+    mac_recovery = event_name == "workflow_dispatch" and os.environ.get("MIMOTION_RECOVERY") == "true"
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    final_scheduled_run = is_final_scheduled_run()
+    if (cloud_recovery and time_bj.time() < _dt_time(20, 0)) or (
+        final_scheduled_run and time_bj.time() < FINAL_START_BJ
+    ):
+        print("完整定时任务已延迟到下一日，跳过，避免写入错误日期")
         check_previous_day_and_notify()
         raise SystemExit(0)
+    if cloud_recovery or mac_recovery or final_scheduled_run:
+        if not recovery_is_needed(token, target_date, time_bj):
+            print("当天已有完成凭证，不重复执行完整提交")
+            check_previous_day_and_notify()
+            raise SystemExit(0)
+    else:
+        skip_partial, skip_reason = should_skip_partial_run(token, target_date, time_bj)
+        if skip_partial:
+            print(f"中间槽位跳过任何账号提交，原因：{skip_reason}")
+            check_previous_day_and_notify()
+            raise SystemExit(0)
     encrypt_support = False
     user_tokens = dict()
     if os.environ.__contains__("AES_KEY") is True:
@@ -522,9 +596,9 @@ if __name__ == "__main__":
             traceback.print_exc()
             exit(1)
         # 创建推送配置对象
-        event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
-        final_scheduled_run = is_final_scheduled_run(config)
-        full_range_run = event_name == "workflow_dispatch" or final_scheduled_run
+        full_range_run = event_name == "workflow_dispatch" or final_scheduled_run or cloud_recovery
+        if cloud_recovery:
+            print("20:00 云端兜底：未找到完成凭证，执行完整范围")
         push_config = push_util.PushConfig(
             push_plus_token=config.get('PUSH_PLUS_TOKEN'),
             push_plus_hour=config.get('PUSH_PLUS_HOUR'),
@@ -551,7 +625,9 @@ if __name__ == "__main__":
             print(f"多账号执行间隔：{sleep_seconds}")
             use_concurrent = False
         # endregion
-        execute(full_range_run)
+        result = execute(full_range_run)
+        if cloud_recovery:
+            notify_cloud_recovery(target_date, result)
 
         # 跨天补漏检测（不能影响主刷步流程结果）
         try:

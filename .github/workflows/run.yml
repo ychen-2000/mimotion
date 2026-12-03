@@ -6,15 +6,19 @@ concurrency:
 
 on:
   schedule:
-    - cron: '30 3,4,5,6 * * *'
-    - cron: '53 6 * * *'
-    - cron: '23 7 * * *'
+    - cron: '30 0,1,18,20,22 * * *'
+    - cron: '23 2 * * *'
+    - cron: '0 12 * * *'
   workflow_dispatch:
     inputs:
       target_date:
         description: '补刷日期（YYYY-MM-DD），留空则刷北京时间当天'
         required: false
         type: string
+      recovery:
+        description: '兜底模式：已有目标日期完成凭证时跳过'
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -40,6 +44,7 @@ jobs:
             CONFIG: ${{ secrets.CONFIG }}
             AES_KEY: ${{ secrets.AES_KEY }}
             MIMOTION_DATE: ${{ inputs.target_date }}
+            MIMOTION_RECOVERY: ${{ inputs.recovery }}
             GITHUB_EVENT_NAME: ${{ github.event_name }}
             GITHUB_EVENT_SCHEDULE: ${{ github.event.schedule }}
             GITHUB_TOKEN: ${{ secrets.PAT }}

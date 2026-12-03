@@ -8,14 +8,14 @@
     <array>
         <string>/usr/bin/python3</string>
         <string>/Users/quqi/Library/Application Support/mimotion/check_daily.py</string>
-        <string>--auto-recover</string>
+        <string>--local</string>
     </array>
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
-        <integer>17</integer>
+        <integer>21</integer>
         <key>Minute</key>
-        <integer>0</integer>
+        <integer>30</integer>
     </dict>
     <key>EnvironmentVariables</key>
     <dict>

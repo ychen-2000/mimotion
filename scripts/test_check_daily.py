@@ -90,10 +90,12 @@ class CheckDailyTest(unittest.TestCase):
         stderr = io.StringIO()
         return contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), stdout, stderr
 
-    def invoke(self, fake_gh, argv, now=None, now_side_effect=None):
+    def invoke(self, fake_gh, argv, now=None, now_side_effect=None, notify=None):
         """patch 所有外部边界；返回值 + stdout/stderr + fake gh。"""
         if now is None:
             now = datetime.datetime(2026, 12, 2, 12, 0, tzinfo=check_daily.BEIJING_TZ)
+        if notify is None:
+            notify = mock.Mock(return_value=True)
         out, err, stdout, stderr = self.capture()
         now_patch = mock.patch.object(
             check_daily, "now_beijing",
@@ -104,6 +106,7 @@ class CheckDailyTest(unittest.TestCase):
                 mock.patch.object(check_daily.time, "sleep") as sleep, \
                 now_patch, \
                 mock.patch.object(check_daily, "gh_api", side_effect=fake_gh.api), \
+                mock.patch.object(check_daily, "desktop_notify", notify), \
                 mock.patch.object(check_daily.subprocess, "run", side_effect=fake_gh.run):
             with out, err:
                 code = check_daily.main(argv)
@@ -342,6 +345,208 @@ class CheckDailyTest(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertTrue(any("mimotion 今日未刷步" in str(call[1]) for call in gh.calls
                             if call[0] == "run"))
+
+
+class LocalCheckDailyTest(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.state_path = os.path.join(self.temp_dir.name, "dispatch.json")
+        self.notify = mock.Mock(return_value=True)
+
+    def capture(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        return contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), stdout, stderr
+
+    def invoke(self, fake_gh, argv, check_gh=0, now=None, gh_api=None):
+        if now is None:
+            now = datetime.datetime(2026, 12, 2, 21, 30, tzinfo=check_daily.BEIJING_TZ)
+        if gh_api is None:
+            gh_api = fake_gh.api
+        out, err, stdout, stderr = self.capture()
+        with mock.patch.object(check_daily, "check_gh", return_value=check_gh), \
+                mock.patch.object(check_daily, "now_beijing", return_value=now), \
+                mock.patch.object(check_daily, "gh_api", side_effect=gh_api), \
+                mock.patch.object(check_daily, "desktop_notify", self.notify), \
+                mock.patch.object(check_daily.time, "sleep"), \
+                mock.patch.object(check_daily.subprocess, "run", side_effect=fake_gh.run):
+            with out, err:
+                code = check_daily.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue(), fake_gh
+
+    def argv(self, *extra):
+        return [
+            "--local", "--date", DAY.isoformat(), "--state-file", self.state_path,
+            "--recheck-delay", "0", "--confirm-timeout", "0",
+        ] + list(extra)
+
+    def test_local_marker_skips_dispatch_and_wait(self):
+        fake_gh = FakeGh(artifacts=[artifact_item()])
+        code, stdout, stderr, gh = self.invoke(fake_gh, self.argv())
+        self.assertEqual(0, code)
+        self.assertIn("完成标记有效", stdout)
+        self.assertFalse(gh.commands)
+        self.notify.assert_not_called()
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_local_two_marker_queries_before_dispatch(self):
+        calls = {"n": 0}
+
+        def marker_on_second(endpoint, jq, timeout=60):
+            calls["n"] += 1
+            return [artifact_item()] if calls["n"] == 2 else []
+
+        fake_gh = FakeGh()
+        code, stdout, stderr, gh = self.invoke(fake_gh, self.argv(), gh_api=marker_on_second)
+        self.assertEqual(0, code)
+        self.assertEqual(2, calls["n"])
+        self.assertFalse(gh.commands)
+
+    def test_local_dispatch_once_then_bounded_followup_without_success_claim(self):
+        fake_gh = FakeGh()
+
+        queries = {"n": 0}
+
+        def artifact_then_marker(endpoint, jq, timeout=60):
+            if "/actions/artifacts" in endpoint:
+                queries["n"] += 1
+                if queries["n"] == 4:
+                    return [artifact_item()]
+            return fake_gh.api(endpoint, jq, timeout=timeout)
+
+        argv = self.argv("--confirm-timeout", "30", "--local-recheck-interval", "15")
+        with mock.patch.object(check_daily.time, "sleep") as sleep:
+            code, stdout, stderr, gh = self.invoke(
+                fake_gh, argv, gh_api=artifact_then_marker
+            )
+        self.assertEqual(0, code)
+        dispatched = [c for c in gh.commands if c[:4] == ["gh", "workflow", "run", "run.yml"]]
+        self.assertEqual(1, len(dispatched))
+        self.assertIn("target_date=2026-12-02", dispatched[0])
+        self.assertIn("recovery=true", dispatched[0])
+        self.assertNotIn("通知", " ".join(str(c) for c in gh.calls))
+        self.assertIn("完成标记已确认", stdout)
+        self.assertIn("等待 15 秒后复查完成标记", stdout)
+        self.notify.assert_not_called()
+        with open(self.state_path, "r", encoding="utf-8") as handle:
+            self.assertTrue(json.load(handle)[DAY.isoformat()]["dispatched"])
+
+    def test_local_inflight_waits_but_never_duplicates(self):
+        fake_gh = FakeGh(workflows={"run.yml": [pending_run()]})
+        code, stdout, stderr, gh = self.invoke(fake_gh, self.argv())
+        self.assertEqual(1, code)
+        self.assertEqual([], [c for c in gh.commands
+                              if c[:4] == ["gh", "workflow", "run", "run.yml"]])
+        self.assertIn("不重复派发", stderr)
+        self.assertIn("不能据此判定成功", stderr)
+        self.assertTrue(any("在途" in str(c) for c in self.notify.call_args_list))
+        self.assertTrue(any("未在时限内确认" in str(c) for c in self.notify.call_args_list))
+
+    def test_local_network_error_posts_desktop_notice_without_dispatch(self):
+        def broken_api(endpoint, jq, timeout=60):
+            raise RuntimeError("gh api 查询失败：network unreachable")
+
+        fake_gh = FakeGh()
+        out, err, stdout, stderr = self.capture()
+        with mock.patch.object(check_daily, "check_gh", return_value=0), \
+                mock.patch.object(check_daily, "now_beijing",
+                                  return_value=datetime.datetime(
+                                      2026, 12, 2, 21, 30, tzinfo=check_daily.BEIJING_TZ)), \
+                mock.patch.object(check_daily, "gh_api", side_effect=broken_api), \
+                mock.patch.object(check_daily, "desktop_notify", self.notify), \
+                mock.patch.object(check_daily.time, "sleep"), \
+                mock.patch.object(check_daily.subprocess, "run", side_effect=fake_gh.run):
+            with out, err:
+                code = check_daily.main(self.argv())
+        self.assertEqual(1, code)
+        self.assertIn("网络连接异常", stderr.getvalue())
+        self.assertEqual([], fake_gh.commands)
+        self.assertTrue(any("网络/GitHub 问题" in str(c) for c in self.notify.call_args_list))
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_only_local_dispatch_sets_recovery_true(self):
+        argv = self.argv("--confirm-timeout", "30", "--local-recheck-interval", "15")
+        fake_gh = FakeGh()
+        calls = {"n": 0}
+
+        def dispatch_then_stop(endpoint, jq, timeout=60):
+            calls["n"] += 1
+            if calls["n"] >= 4:
+                raise RuntimeError("stop-after-dispatch")
+            return fake_gh.api(endpoint, jq, timeout=timeout)
+
+        self.invoke(fake_gh, argv, gh_api=dispatch_then_stop)
+        local_commands = [c for c in fake_gh.commands
+                          if c[:4] == ["gh", "workflow", "run", "run.yml"]]
+        self.assertEqual(1, len(local_commands))
+        self.assertIn("recovery=true", local_commands[0])
+
+        nonlocal_gh = FakeGh()
+        nonlocal_gh.commands.clear()
+        self.invoke(nonlocal_gh, [
+            "--date", DAY.isoformat(), "--state-file", os.path.join(
+                self.temp_dir.name, "nonlocal-dispatch.json"
+            ),
+            "--auto-recover", "--recheck-delay", "0",
+        ])
+        nonlocal_commands = [c for c in nonlocal_gh.commands
+                             if c[:4] == ["gh", "workflow", "run", "run.yml"]]
+        self.assertEqual(1, len(nonlocal_commands))
+        self.assertNotIn("recovery=true", nonlocal_commands[0])
+
+    def test_local_dispatch_failure_posts_separate_desktop_notice(self):
+        def failing_run(cmd, **kwargs):
+            fake_gh.calls.append(("run", list(cmd)))
+            fake_gh.commands.append(list(cmd))
+            return mock.Mock(returncode=2, stdout="", stderr="HTTP 422")
+
+        fake_gh = FakeGh()
+        fake_gh.run = failing_run
+        code, stdout, stderr, gh = self.invoke(fake_gh, self.argv())
+        self.assertEqual(2, code)
+        self.assertIn("补跑失败", stderr)
+        self.assertTrue(any("本地检查失败" in str(c) for c in self.notify.call_args_list))
+        # 提交失败时“已提交”去重状态可能已落盘；不能误报成功，后续也不会重复派发。
+        if os.path.exists(self.state_path):
+            with open(self.state_path, "r", encoding="utf-8") as handle:
+                self.assertTrue(json.load(handle)[DAY.isoformat()]["dispatched"])
+
+    def test_local_dry_run_never_notifies_dispatches_or_waits(self):
+        fake_gh = FakeGh()
+        argv = self.argv("--dry-run", "--confirm-timeout", "120")
+        queries = {"n": 0}
+
+        def no_marker_then_complete(endpoint, jq, timeout=60):
+            if "/actions/artifacts" in endpoint:
+                queries["n"] += 1
+                if queries["n"] >= 5:
+                    return [artifact_item()]
+            return fake_gh.api(endpoint, jq, timeout=timeout)
+
+        with mock.patch.object(check_daily.time, "sleep") as sleep:
+            code, stdout, stderr, gh = self.invoke(
+                fake_gh, argv, gh_api=no_marker_then_complete
+            )
+        self.assertEqual(0, code)
+        self.assertIn("[dry-run] 不写入补跑去重状态", stdout)
+        self.assertIn("[dry-run] 将提交当天补跑请求", stdout)
+        self.assertIn("[dry-run] 不等待", stdout)
+        self.assertEqual([], gh.commands)
+        self.notify.assert_not_called()
+        self.assertEqual(0, sleep.call_count)
+        self.assertFalse(os.path.exists(self.state_path))
+
+    def test_desktop_notify_uses_argv_and_never_interpolates_text(self):
+        with mock.patch.object(check_daily.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0, stdout="", stderr="")
+            check_daily.desktop_notify("a'quote", "line1\n$(rm -rf /)", False)
+        cmd = run.call_args.args[0]
+        self.assertEqual("/usr/bin/osascript", cmd[0])
+        self.assertIn("on run argv", cmd[2])
+        self.assertNotIn("$(rm -rf /)", cmd[2])
+        self.assertEqual("a'quote", cmd[4])
+        self.assertEqual("line1\n$(rm -rf /)", cmd[5])
 
 
 if __name__ == "__main__":

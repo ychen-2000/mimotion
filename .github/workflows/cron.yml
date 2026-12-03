@@ -10,7 +10,7 @@ jobs:
       - name: Print fixed schedule
         run: |
           echo "Fixed schedules in .github/workflows/run.yml:"
-          echo "  '30 3,4,5,6 * * *'  # 11:30-14:30 Beijing, partial runs"
-          echo "  '53 6 * * *'        # 14:53 Beijing, partial run"
-          echo "  '23 7 * * *'        # 15:23 Beijing, final full run"
+          echo "  '30 0,1,18,20,22 * * *'  # 02:30,04:30,06:30,08:30,09:30 Beijing, partial runs"
+          echo "  '23 2 * * *'             # 10:23 Beijing, final full run"
+          echo "  '0 12 * * *'             # 20:00 Beijing, cloud marker check and recovery"
           echo "Random Cron workflow rewriting is disabled; repository is unchanged."
