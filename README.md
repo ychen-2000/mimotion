@@ -166,7 +166,7 @@ python3 scripts/backfill.py 2026-11-23..2026-11-27
 
 - 有账号刷步失败：立即推送一次失败提醒，不受时段限制。
 - 全部成功：10:23 主跑和确实执行了的 20:00 云端补跑会发送完成提醒；分段成功及凭证已存在时的晚间检查不推送。
-- 手动触发/补刷：成功后不推送完成提醒；若失败仍会推送失败提醒。
+- 手动触发/补刷：全部账号提交成功后发带日期的 PushPlus 完成提醒；失败继续按原规则提醒。Mac 自动兜底不发这条手动完成提醒。
 
 完整主跑和云端兜底均以固定 cron 身份识别，不再由 `CRON_HOURS` 或 `PUSH_PLUS_HOUR` 决定。
 
@@ -195,16 +195,7 @@ macOS 后台任务从 `~/Library/Application Support/mimotion/check_daily.py` �
 
 ### 八、忘记配置后的处理
 
-- 当长时间没有使用或者忘记了配置，可以通过手动触发工作流来发送配置信息到企业微信通知中，或者telegram机器人，请务必配置在私有的企业微信或telegram群组中，避免密码等敏感信息泄露给别人
-- 步骤：
-  - 首先配置Secrets：`INSPECT_WECHAT_HOOK_KEY` 配置企业微信机器人的key，具体请参考企业微信机器人文档。
-  - telegram配置Secrets：`INSPECT_TELEGRAM_BOT_TOKEN`和`INSPECT_TELEGRAM_CHAT_ID` 配置机器人的token和聊天chatId，具体请参考TelegramBot文档。
-  - 然后点击Actions，左侧选择 `提取配置信息` 手动运行它，运行成功后，将配置信息发送到企业微信或telegram中。企业微信或者telegram的推送自己按需选择，如果都不配置，请使用日志打印的方式。
-- 如果没有企业微信或telegram，可以配置Secrets: `INSPECT_AES_KEY` 注意是16位的字符串，请勿使用弱密码，避免被人猜到。
-  - 在Secrets中配置后，运行上述的Actions，然后在执行结果中查看日志打印的base64字符串。
-  - 提取base64字符串后，可以使用在线AES加解密网站进行解密，加密方式为CBC，填充方式为PKCS7，密钥长度128bit，密钥和偏移量（iv）均为INSPECT_AES_KEY
-  - 可用网站：https://www.toolhelper.cn/SymmetricEncryption/AES
-- 以上两种方式都可以提取 CONFIG，PAT，AES_KEY 三个Secrets配置，请自行选择。
+已移除导出 Secrets 的工作流。请从原始备份恢复配置，或在仓库的 Actions Secrets 设置中重新填写；不要把账号或令牌发到日志和聊天群。
 
 ## 注意事项
 

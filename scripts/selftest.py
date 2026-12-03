@@ -530,6 +530,17 @@ def main() -> int:
         check(notify.call_count == 1 and "待工作流上传" in notify.call_args.args[1],
               "cloud notice requires written marker and does not claim upload")
 
+    with _mock.patch.object(app, "_dispatch_notify") as notify:
+        date = "2026-12-02"
+        success = (3, 3, "marker.txt")
+        app.notify_manual_backfill("workflow_dispatch", False, date, (3, 2, None))
+        app.notify_manual_backfill("workflow_dispatch", True, date, success)
+        app.notify_manual_backfill("schedule", False, date, success)
+        check(notify.call_count == 0, "manual success notice excludes partial failure, Mac recovery, and schedules")
+        app.notify_manual_backfill("workflow_dispatch", False, date, success)
+        check(notify.call_count == 1 and date in notify.call_args.args[0],
+              "manual full success dispatches one dated PushPlus notice")
+
     # Artifact query uses server-side exact name filter, and malformed responses fail loudly.
     with _mock.patch.object(app, "_github_api_request", return_value={"artifacts": []}) as api:
         check(app._completion_artifact_exists("t", "2026-12-02", FIXED_NOW) is False,
@@ -573,12 +584,10 @@ def main() -> int:
     check("cancel-in-progress: false" in workflow and "group: mimotion-brush-steps" in workflow,
           "all schedules including cloud check share the non-cancelling concurrency group")
     check("CRON_HOURS" not in workflow, "run.yml no longer rewrites schedule via CRON_HOURS")
-    cron_workflow = (ROOT / ".github/workflows/cron.yml").read_text(encoding="utf-8")
-    check("workflow_run:" not in cron_workflow and "cron_convert.sh" not in cron_workflow,
-          "Random Cron no longer auto-rewrites repository")
-    check("workflow_dispatch:" in cron_workflow and "'23 2 * * *'" in cron_workflow
-          and "'0 12 * * *'" in cron_workflow,
-          "Random Cron is manual-only and prints the new fixed schedule")
+    workflow_dir = ROOT / ".github/workflows"
+    check(all(not (workflow_dir / name).exists() for name in ("cron.yml", "star.yml", "inspect_configs.yml")),
+          "retired workflows are removed")
+    check((workflow_dir / "notify.yml").is_file(), "PushPlus notification workflow is kept")
     publish_pos = workflow.index("name: Publish completion marker")
     persist_pos = workflow.index("name: persist tokens")
     check(publish_pos < persist_pos, "workflow publishes completion artifact before token persistence")

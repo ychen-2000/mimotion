@@ -484,6 +484,15 @@ def notify_cloud_recovery(target_date, result):
         )
 
 
+def notify_manual_backfill(event, mac_recovery, target_date, result):
+    total, success_count, marker_path = result
+    if event == "workflow_dispatch" and not mac_recovery and marker_path and total > 0 and success_count == total:
+        _dispatch_notify(
+            f"mimotion 手动补跑完成（{target_date}）",
+            f"目标日期：{target_date}（北京时间）。全部 {total} 个账号提交成功；完成凭证已生成，待工作流上传。",
+        )
+
+
 def check_previous_day_and_notify():
     """仅 schedule 触发时，以昨天完成 artifact 判断是否达标；缺失则触发提醒。"""
     if os.environ.get("GITHUB_EVENT_NAME", "").strip() != "schedule":
@@ -628,6 +637,8 @@ if __name__ == "__main__":
         result = execute(full_range_run)
         if cloud_recovery:
             notify_cloud_recovery(target_date, result)
+        else:
+            notify_manual_backfill(event_name, mac_recovery, target_date, result)
 
         # 跨天补漏检测（不能影响主刷步流程结果）
         try:
