@@ -56,6 +56,15 @@ FINAL_SCHEDULE_CRON = '23 2 * * *'
 CLOUD_SCHEDULE_CRON = '0 12 * * *'
 LEGACY_PARTIAL_SCHEDULE_CRONS = ('30 3,4,5,6 * * *', '53 6 * * *', '23 7 * * *')
 FINAL_START_BJ = _dt_time(10, 23)
+LATE_RECOVERY_START_BJ = _dt_time(12, 0)
+# GitHub schedule 事件只带 cron 字面量，不带“本应触发的 slot 时间”。
+# 只把当前明确的 partial cron 列为可升级候选；历史/未知 cron 一律不 promotion。
+# UTC cron -> 北京时间槽位：30 0,1,18,20,22 * * * => 08:30/09:30/02:30/04:30/06:30。
+PROMOTABLE_PARTIAL_BJ_SLOTS = {
+    PARTIAL_SCHEDULE_CRON: (_dt_time(2, 30), _dt_time(4, 30), _dt_time(6, 30),
+                            _dt_time(8, 30), _dt_time(9, 30)),
+    LATE_PARTIAL_SCHEDULE_CRON: (_dt_time(9, 30),),
+}
 
 
 def get_scheduled_cron():
@@ -96,6 +105,102 @@ def is_cloud_scheduled_run():
 def is_partial_scheduled_run():
     """除末次与云端核对外，schedule 身份按中间槽位处理；未知 cron 也先预检。"""
     return get_scheduled_run_kind() == "partial"
+
+
+def _to_beijing(value):
+    bj_tz = pytz.timezone('Asia/Shanghai')
+    return (value if value.tzinfo else value.replace(tzinfo=bj_tz)).astimezone(bj_tz)
+
+
+def get_scheduled_run_creation(token, now):
+    """按 GITHUB_RUN_ID 精确查询本次 run 的 created_at，并转换为北京时间。
+
+    调度事件只有 cron、没有 intended slot timestamp；rerun 的事件载荷仍可能是旧 cron，
+    因此日期归属使用 GitHub run API 的 created_at。GitHub 不公开原始排队时间，本检查
+    只能保守确认 run 创建于目标北京日、且不早于当天第一个部分槽位，无法排除 >24h 延迟。
+    """
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if not token or not run_id or not run_id.isdigit():
+        raise RuntimeError("缺少 GitHub token 或有效 GITHUB_RUN_ID，无法确认 run 创建时间")
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not repo:
+        raise RuntimeError("缺少 GITHUB_REPOSITORY，无法确认 run 创建时间")
+    # 明确只查当前 run id；不用列表猜测，也不改事件载荷。
+    run_data = _github_api_request(
+        f"https://api.github.com/repos/{repo}/actions/runs/{run_id}", token, timeout=20
+    )
+    if not isinstance(run_data, dict):
+        raise ValueError(f"run API 返回格式异常：{str(run_data)[:200]}")
+    created_at = _parse_github_time(run_data.get("created_at"))
+    if created_at is None:
+        raise ValueError("run API 未返回可解析的 created_at")
+    bj_tz = pytz.timezone('Asia/Shanghai')
+    created_bj = created_at.astimezone(bj_tz)
+    now_bj = _to_beijing(now)
+    if created_bj > now_bj:
+        raise ValueError("run created_at is in the future relative to runtime")
+    return created_bj, now_bj.date()
+
+
+def partial_promotion_reason(schedule_cron, created_bj, target_date):
+    """判断延迟 partial 是否有明确、保守的同日 cron firing 证据。"""
+    slots = PROMOTABLE_PARTIAL_BJ_SLOTS.get(schedule_cron)
+    if not slots:
+        return False, "unknown-cron-cannot-promote"
+    first_slot = min(slots)
+    if str(created_bj.date()) != str(target_date):
+        return False, "run-created-at-not-target-beijing-date"
+    if created_bj.time() < first_slot:
+        return False, "run-created-before-first-partial-slot-ambiguous"
+    # created_at 落在当天首个部分槽位之后，仍无法证明“本应触发的 slot”是哪一次；
+    # 只把它当作保守的 same-day association，不向 GitHub 要求它不提供的原始时间戳。
+    return True, "run-created-at-confirmed-same-beijing-date-after-first-partial-slot"
+
+
+def should_promote_late_partial(token, target_date, now):
+    """北京 >=12:00 的 partial 只有确认同日 run 创建时间且无完成凭证才升级为完整恢复。"""
+    if not is_partial_scheduled_run():
+        return False, "not-a-scheduled-partial-run"
+    now = _to_beijing(now)
+    if now.time() < LATE_RECOVERY_START_BJ:
+        return False, "before-12:00-bj"
+    schedule_cron = get_scheduled_cron()
+    try:
+        created_bj, bj_date = get_scheduled_run_creation(token, now)
+        if str(bj_date) != str(target_date) or str(created_bj.date()) != str(target_date):
+            return False, "run-created-at-not-target-beijing-date"
+        ok, reason = partial_promotion_reason(schedule_cron, created_bj, target_date)
+        if not ok:
+            return False, reason
+        if _completion_artifact_exists(token, target_date, now):
+            return False, "target-date-completion-artifact-exists"
+    except Exception as exc:
+        # 任何 API/格式/凭证异常都不写入：由调用方直接跳过。
+        print(f"延迟部分任务升级检查失败，跳过：{exc}")
+        return False, "late-recovery-verification-failed"
+    return True, "late-partial-promoted-to-full-recovery"
+
+
+def should_skip_partial_run(token, target_date, now):
+    """10:23–11:59 留出主跑窗口；其余旧行为保持不变，>=12:00 由升级流程接管。"""
+    if not is_partial_scheduled_run():
+        return False, "not-a-scheduled-partial-run"
+    now = _to_beijing(now)
+    if now.time() >= LATE_RECOVERY_START_BJ:
+        return True, "late-recovery-window-12:00-bj"
+    if now.time() >= FINAL_START_BJ:
+        return True, "reached-final-slot-start-10:23-bj"
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    if not token or not repo:
+        return True, "missing-github-token-or-repository-cannot-verify-completion"
+    try:
+        artifact_found = _completion_artifact_exists(token, target_date, now)
+    except Exception as exc:
+        print(f"完成标记检查失败，跳过中间槽位以免覆盖已完成数据：{exc}")
+        return True, "completion-artifact-check-failed"
+    if artifact_found:
+        return True, "target-date-completion-artifact-exists"
+    return False, "no-completion-artifact-and-before-final-slot-start"
 
 
 # 虚拟ip地址
@@ -428,27 +533,6 @@ def _completion_artifact_exists(token, target_date, now):
     return False
 
 
-def should_skip_partial_run(token, target_date, now):
-    """中间槽位防覆盖预检：到点后或已有当日完成标记则跳过；查询异常一律不提交部分刷步。"""
-    if not is_partial_scheduled_run():
-        return False, "not-a-scheduled-partial-run"
-    if now.tzinfo is None:
-        now = now.astimezone(pytz.timezone('Asia/Shanghai'))
-    if now.time() >= FINAL_START_BJ:
-        return True, "reached-final-slot-start-10:23-bj"
-    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    if not token or not repo:
-        return True, "missing-github-token-or-repository-cannot-verify-completion"
-    try:
-        artifact_found = _completion_artifact_exists(token, target_date, now)
-    except Exception as exc:
-        print(f"完成标记检查失败，跳过中间槽位以免覆盖已完成数据：{exc}")
-        return True, "completion-artifact-check-failed"
-    if artifact_found:
-        return True, "target-date-completion-artifact-exists"
-    return False, "no-completion-artifact-and-before-final-slot-start"
-
-
 def _dispatch_notify(title, content):
     """复用 notify.yml 发提醒；token/repo 缺失时只记录，不改变主流程。"""
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -481,6 +565,15 @@ def notify_cloud_recovery(target_date, result):
         _dispatch_notify(
             f"mimotion 云端恢复完成（{target_date}）",
             f"20:00 云端兜底确认全部 {total} 个账号提交成功；完成凭证已生成并待工作流上传。",
+        )
+
+
+def notify_late_partial_recovery(target_date, result):
+    total, _, marker_path = result
+    if marker_path:
+        _dispatch_notify(
+            f"mimotion 延迟任务恢复完成（{target_date}）",
+            f"12:00 后延迟的部分任务已按同日 run 创建时间确认，并完成全量恢复：全部 {total} 个账号提交成功；完成凭证已生成并待工作流上传。",
         )
 
 
@@ -563,6 +656,7 @@ if __name__ == "__main__":
     mac_recovery = event_name == "workflow_dispatch" and os.environ.get("MIMOTION_RECOVERY") == "true"
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     final_scheduled_run = is_final_scheduled_run()
+    late_partial_recovery = False
     if (cloud_recovery and time_bj.time() < _dt_time(20, 0)) or (
         final_scheduled_run and time_bj.time() < FINAL_START_BJ
     ):
@@ -574,12 +668,22 @@ if __name__ == "__main__":
             print("当天已有完成凭证，不重复执行完整提交")
             check_previous_day_and_notify()
             raise SystemExit(0)
-    else:
-        skip_partial, skip_reason = should_skip_partial_run(token, target_date, time_bj)
-        if skip_partial:
-            print(f"中间槽位跳过任何账号提交，原因：{skip_reason}")
-            check_previous_day_and_notify()
-            raise SystemExit(0)
+    elif is_partial_scheduled_run():
+        if time_bj.time() >= LATE_RECOVERY_START_BJ:
+            promote, promote_reason = should_promote_late_partial(token, target_date, time_bj)
+            if promote:
+                late_partial_recovery = True
+                print(f"延迟部分任务升级为完整恢复：{promote_reason}")
+            else:
+                print(f"延迟部分任务不执行任何账号提交，原因：{promote_reason}")
+                check_previous_day_and_notify()
+                raise SystemExit(0)
+        else:
+            skip_partial, skip_reason = should_skip_partial_run(token, target_date, time_bj)
+            if skip_partial:
+                print(f"中间槽位跳过任何账号提交，原因：{skip_reason}")
+                check_previous_day_and_notify()
+                raise SystemExit(0)
     encrypt_support = False
     user_tokens = dict()
     if os.environ.__contains__("AES_KEY") is True:
@@ -605,9 +709,12 @@ if __name__ == "__main__":
             traceback.print_exc()
             exit(1)
         # 创建推送配置对象
-        full_range_run = event_name == "workflow_dispatch" or final_scheduled_run or cloud_recovery
+        full_range_run = (event_name == "workflow_dispatch" or final_scheduled_run
+                          or cloud_recovery or late_partial_recovery)
         if cloud_recovery:
             print("20:00 云端兜底：未找到完成凭证，执行完整范围")
+        elif late_partial_recovery:
+            print("延迟部分任务兜底：同日 run 创建时间已确认且无完成凭证，执行完整范围")
         push_config = push_util.PushConfig(
             push_plus_token=config.get('PUSH_PLUS_TOKEN'),
             push_plus_hour=config.get('PUSH_PLUS_HOUR'),
@@ -637,6 +744,8 @@ if __name__ == "__main__":
         result = execute(full_range_run)
         if cloud_recovery:
             notify_cloud_recovery(target_date, result)
+        elif late_partial_recovery:
+            notify_late_partial_recovery(target_date, result)
         else:
             notify_manual_backfill(event_name, mac_recovery, target_date, result)
 
