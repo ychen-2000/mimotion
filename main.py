@@ -56,7 +56,13 @@ FINAL_SCHEDULE_CRON = '23 2 * * *'
 CLOUD_SCHEDULE_CRON = '0 12 * * *'
 LEGACY_PARTIAL_SCHEDULE_CRONS = ('30 3,4,5,6 * * *', '53 6 * * *', '23 7 * * *')
 FINAL_START_BJ = _dt_time(10, 23)
-LATE_RECOVERY_START_BJ = _dt_time(12, 0)
+# 同日延迟 partial 从 10:23（含）起就进入完整恢复窗口，不再保留旧的 12:00 宽限期。
+LATE_RECOVERY_START_BJ = FINAL_START_BJ
+# GitHub 只暴露 run 创建时间，不暴露原始排队/触发时刻。对固定 20:00 云端 cron 采用
+# 保守的 24 小时窗口映射：创建于今天 00:00–10:23 或昨天 20:00–24:00 都归属昨天；
+# 今天 10:23–20:00 与更早/更晚都视为歧义，绝不猜日期，也不自动跨过一天。
+OVERNIGHT_CLOUD_END_BJ = FINAL_START_BJ
+PREVIOUS_CLOUD_SLOT_BJ = _dt_time(20, 0)
 # GitHub schedule 事件只带 cron 字面量，不带“本应触发的 slot 时间”。
 # 只把当前明确的 partial cron 列为可升级候选；历史/未知 cron 一律不 promotion。
 # UTC cron -> 北京时间槽位：30 0,1,18,20,22 * * * => 08:30/09:30/02:30/04:30/06:30。
@@ -158,12 +164,12 @@ def partial_promotion_reason(schedule_cron, created_bj, target_date):
 
 
 def should_promote_late_partial(token, target_date, now):
-    """北京 >=12:00 的 partial 只有确认同日 run 创建时间且无完成凭证才升级为完整恢复。"""
+    """北京 >=10:23 的 partial 只有确认同日 run 创建时间且无完成凭证才升级为完整恢复。"""
     if not is_partial_scheduled_run():
         return False, "not-a-scheduled-partial-run"
     now = _to_beijing(now)
     if now.time() < LATE_RECOVERY_START_BJ:
-        return False, "before-12:00-bj"
+        return False, "before-final-slot-start-10:23-bj"
     schedule_cron = get_scheduled_cron()
     try:
         created_bj, bj_date = get_scheduled_run_creation(token, now)
@@ -172,22 +178,22 @@ def should_promote_late_partial(token, target_date, now):
         ok, reason = partial_promotion_reason(schedule_cron, created_bj, target_date)
         if not ok:
             return False, reason
+        # 精确到当前 run id 的创建时间；查不到或格式异常都按歧义处理，不执行提交。
         if _completion_artifact_exists(token, target_date, now):
             return False, "target-date-completion-artifact-exists"
     except Exception as exc:
-        # 任何 API/格式/凭证异常都不写入：由调用方直接跳过。
-        print(f"延迟部分任务升级检查失败，跳过：{exc}")
-        return False, "late-recovery-verification-failed"
+        # 任何 API/格式/凭证异常都不写入，抛给调用方产生可见告警。
+        raise RuntimeError(f"late-recovery-verification-failed: {exc}") from exc
     return True, "late-partial-promoted-to-full-recovery"
 
 
 def should_skip_partial_run(token, target_date, now):
-    """10:23–11:59 留出主跑窗口；其余旧行为保持不变，>=12:00 由升级流程接管。"""
+    """10:23 起把窗口留给完整主跑/升级流程；此前保持原有分段步数策略。"""
     if not is_partial_scheduled_run():
         return False, "not-a-scheduled-partial-run"
     now = _to_beijing(now)
     if now.time() >= LATE_RECOVERY_START_BJ:
-        return True, "late-recovery-window-12:00-bj"
+        return True, "reached-final-slot-start-10:23-bj"
     if now.time() >= FINAL_START_BJ:
         return True, "reached-final-slot-start-10:23-bj"
     repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
@@ -559,6 +565,47 @@ def recovery_is_needed(token, target_date, now):
     return not _completion_artifact_exists(token, target_date, now)
 
 
+def resolve_cloud_target_date(now):
+    """用本次 run 的 created_at 精确判定 20:00 云端 cron 的目标北京日期。
+
+    GitHub 不提供原始排队时刻，只提供 run 创建时间；这里对固定 20:00 cron 采用
+    保守的 24 小时归属规则。任何无法唯一映射的情况都抛错并告警，绝不猜日期，也不
+    自动跨越超过一天的补漏。
+    """
+    if not is_cloud_scheduled_run():
+        raise RuntimeError("cloud-date-verification-failed: not-a-cloud-scheduled-run")
+    now = _to_beijing(now)
+    created_bj, bj_date = get_scheduled_run_creation(
+        os.environ.get("GITHUB_TOKEN", "").strip(), now
+    )
+    if created_bj > now:
+        raise RuntimeError("cloud-date-verification-failed: run-created-at-in-future")
+    if created_bj.date() == bj_date:
+        if created_bj.time() < OVERNIGHT_CLOUD_END_BJ:
+            return (bj_date - timedelta(days=1)).isoformat(), (
+                "cloud-created-today-before-10:23-mapped-to-yesterday"
+            )
+        if created_bj.time() >= PREVIOUS_CLOUD_SLOT_BJ:
+            return bj_date.isoformat(), "cloud-created-today-at-or-after-20:00-mapped-to-today"
+        # 今天 10:23 到 20:00 的创建时间无法唯一归属，拒绝猜测。
+        raise RuntimeError("cloud-date-verification-failed: created-today-10:23-to-20:00-ambiguous")
+    if created_bj.date() == bj_date - timedelta(days=1) and created_bj.time() >= PREVIOUS_CLOUD_SLOT_BJ:
+        return (bj_date - timedelta(days=1)).isoformat(), (
+            "cloud-created-yesterday-at-or-after-20:00-mapped-to-yesterday"
+        )
+    raise RuntimeError("cloud-date-verification-failed: run-created-at-outside-bounded-24h-window")
+
+
+def dispatch_verification_alert(stage, exc):
+    """可验证性失败必须可见；复用 notify.yml，但绝不改动账号数据。"""
+    title = f"mimotion 已安全跳过（{stage}）"
+    content = (
+        f"北京时间 {format_now()} 的 {stage} 因查询/日期不唯一而安全跳过，未提交任何账号数据。"
+        f"原因：{exc}。请检查 GITHUB_TOKEN/GITHUB_RUN_ID/GITHUB_REPOSITORY 或手动补刷。"
+    )
+    _dispatch_notify(title, content)
+
+
 def notify_cloud_recovery(target_date, result):
     total, _, marker_path = result
     if marker_path:
@@ -568,12 +615,23 @@ def notify_cloud_recovery(target_date, result):
         )
 
 
+def notify_overnight_cloud_recovery(target_date, result, target_reason):
+    total, _, marker_path = result
+    if marker_path:
+        _dispatch_notify(
+            f"mimotion 前一日 20:00 跨夜恢复完成（{target_date}）",
+            f"前一日 20:00 云端任务于次日到达；依据本次 run created_at（{target_reason}）"
+            f"恢复 {target_date} 而非当天。全部 {total} 个账号提交成功；"
+            f"完成凭证已生成并待工作流上传。",
+        )
+
+
 def notify_late_partial_recovery(target_date, result):
     total, _, marker_path = result
     if marker_path:
         _dispatch_notify(
             f"mimotion 延迟任务恢复完成（{target_date}）",
-            f"12:00 后延迟的部分任务已按同日 run 创建时间确认，并完成全量恢复：全部 {total} 个账号提交成功；完成凭证已生成并待工作流上传。",
+            f"10:23 后延迟的部分任务已按同日 run 创建时间确认，并完成全量恢复：全部 {total} 个账号提交成功；完成凭证已生成并待工作流上传。",
         )
 
 
@@ -649,7 +707,6 @@ if __name__ == "__main__":
     # 北京时间与目标日期都在启动时固化，避免跨天时数据日期和完成标记不一致。
     time_bj = get_beijing_time()
     target_date = zeppHelper.resolve_target_date()
-    os.environ["MIMOTION_DATE"] = target_date
     print(f"本次运行身份：{get_scheduled_run_kind()}，事件 cron={get_scheduled_cron()!r}")
     event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
     cloud_recovery = is_cloud_scheduled_run()
@@ -657,20 +714,45 @@ if __name__ == "__main__":
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     final_scheduled_run = is_final_scheduled_run()
     late_partial_recovery = False
-    if (cloud_recovery and time_bj.time() < _dt_time(20, 0)) or (
-        final_scheduled_run and time_bj.time() < FINAL_START_BJ
-    ):
+    cloud_target_reason = ""
+    if cloud_recovery:
+        try:
+            inferred_date, cloud_target_reason = resolve_cloud_target_date(time_bj)
+        except Exception as exc:
+            print(f"云端任务日期无法唯一确认，安全跳过：{exc}")
+            dispatch_verification_alert("20:00 云端任务", exc)
+            raise SystemExit(0)
+        if inferred_date != target_date:
+            print(f"20:00 云端任务按 run created_at 修正目标日期：{inferred_date}，忽略输入 {target_date}")
+            target_date = inferred_date
+        os.environ["MIMOTION_DATE"] = target_date
+        print(f"20:00 云端任务目标日期：{target_date}（{cloud_target_reason}）")
+    else:
+        os.environ["MIMOTION_DATE"] = target_date
+    if final_scheduled_run and time_bj.time() < FINAL_START_BJ:
         print("完整定时任务已延迟到下一日，跳过，避免写入错误日期")
         check_previous_day_and_notify()
         raise SystemExit(0)
     if cloud_recovery or mac_recovery or final_scheduled_run:
-        if not recovery_is_needed(token, target_date, time_bj):
-            print("当天已有完成凭证，不重复执行完整提交")
-            check_previous_day_and_notify()
+        try:
+            recovery_needed = recovery_is_needed(token, target_date, time_bj)
+        except Exception as exc:
+            print(f"完整任务完成凭证查询失败，安全跳过：{exc}")
+            dispatch_verification_alert("完整任务完成凭证检查", exc)
+            raise SystemExit(0)
+        if not recovery_needed:
+            print(f"目标日期 {target_date} 已有完成凭证，不重复执行完整提交")
+            if not (cloud_recovery and target_date < time_bj.date().isoformat()):
+                check_previous_day_and_notify()
             raise SystemExit(0)
     elif is_partial_scheduled_run():
         if time_bj.time() >= LATE_RECOVERY_START_BJ:
-            promote, promote_reason = should_promote_late_partial(token, target_date, time_bj)
+            try:
+                promote, promote_reason = should_promote_late_partial(token, target_date, time_bj)
+            except Exception as exc:
+                print(f"延迟部分任务验证失败，安全跳过：{exc}")
+                dispatch_verification_alert("延迟部分任务验证", exc)
+                raise SystemExit(0)
             if promote:
                 late_partial_recovery = True
                 print(f"延迟部分任务升级为完整恢复：{promote_reason}")
@@ -712,7 +794,10 @@ if __name__ == "__main__":
         full_range_run = (event_name == "workflow_dispatch" or final_scheduled_run
                           or cloud_recovery or late_partial_recovery)
         if cloud_recovery:
-            print("20:00 云端兜底：未找到完成凭证，执行完整范围")
+            if target_date < time_bj.date().isoformat():
+                print(f"前一日 20:00 云端任务跨夜到达：按 run created_at 恢复 {target_date}，执行完整范围")
+            else:
+                print("20:00 云端兜底：未找到完成凭证，执行完整范围")
         elif late_partial_recovery:
             print("延迟部分任务兜底：同日 run 创建时间已确认且无完成凭证，执行完整范围")
         push_config = push_util.PushConfig(
@@ -743,14 +828,19 @@ if __name__ == "__main__":
         # endregion
         result = execute(full_range_run)
         if cloud_recovery:
-            notify_cloud_recovery(target_date, result)
+            if target_date < time_bj.date().isoformat():
+                notify_overnight_cloud_recovery(target_date, result, cloud_target_reason)
+            else:
+                notify_cloud_recovery(target_date, result)
         elif late_partial_recovery:
             notify_late_partial_recovery(target_date, result)
         else:
             notify_manual_backfill(event_name, mac_recovery, target_date, result)
 
-        # 跨天补漏检测（不能影响主刷步流程结果）
-        try:
-            check_previous_day_and_notify()
-        except Exception as e:
-            print(f"跨天补漏检测异常（已忽略）：{e}")
+        # 跨天补漏检测（不能影响主刷步流程结果）；跨夜恢复的凭证要到后续 YAML
+        # 步骤才上传，此时查询“昨天”必然缺失，不能发出误导性的昨日未达标提醒。
+        if not (cloud_recovery and target_date < time_bj.date().isoformat()):
+            try:
+                check_previous_day_and_notify()
+            except Exception as e:
+                print(f"跨天补漏检测异常（已忽略）：{e}")

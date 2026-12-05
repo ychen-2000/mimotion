@@ -514,7 +514,7 @@ def main() -> int:
             else:
                 os.environ[key] = value
 
-    # 延迟 partial 升级：北京 12:00（含）后，按 run API 的 created_at 确认同日归属，且无完成凭证才全量恢复。
+    # 延迟 partial 升级：北京 10:23（含）后，按 run API 的 created_at 确认同日归属，且无完成凭证才全量恢复。
     late_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
                 "GITHUB_RUN_ID", "MIMOTION_DATE")
     old_late_env = {key: os.environ.get(key) for key in late_env}
@@ -556,7 +556,7 @@ def main() -> int:
         with _mock.patch.object(app, "_github_api_request", fake):
             promoted, reason = app.should_promote_late_partial("test-token", "2026-12-02", late_now)
         check(promoted is True and reason == "late-partial-promoted-to-full-recovery",
-              "12:00+ partial with same-BJ-date run created_at and no marker promotes")
+              "10:23+ partial with same-BJ-date run created_at and no marker promotes")
         check(any("/repos/owner/repo/actions/runs/123456" in url for url in calls),
               "promotion uses exact GET /repos/{repo}/actions/runs/{GITHUB_RUN_ID}")
 
@@ -570,9 +570,13 @@ def main() -> int:
             raise RuntimeError("API down")
 
         with _mock.patch.object(app, "_github_api_request", _boom):
-            promoted, reason = app.should_promote_late_partial("test-token", "2026-12-02", late_now)
-        check(promoted is False and reason == "late-recovery-verification-failed",
-              "run/artifact API error blocks promotion and any write")
+            try:
+                app.should_promote_late_partial("test-token", "2026-12-02", late_now)
+            except RuntimeError as exc:
+                check("late-recovery-verification-failed" in str(exc),
+                      "run/artifact API error raises visibly and blocks promotion/write")
+            else:
+                raise AssertionError("run/artifact API error was swallowed")
 
         # created_at 落在北京时间前一日的部分槽位之前：保守拒绝，避免把跨日 run 当同日恢复。
         previous_day_created = {"created_at": "2026-12-01T15:00:00Z"}  # 北京 12/01 23:00
@@ -598,30 +602,34 @@ def main() -> int:
         check(promoted is False and reason == "unknown-cron-cannot-promote",
               "unknown cron cannot promote even with same-day run creation")
 
-        # 12:00 的边界：11:59:59 不进入升级路径，12:00:00 进入。
+        # 10:23 的边界：10:22:59 不进入升级路径，10:23:00 进入；不再有 12:00 宽限期。
         os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
         calls, fake = _late_api(same_day_created, False)
         with _mock.patch.object(app, "_github_api_request", fake):
             promoted, reason = app.should_promote_late_partial(
                 "test-token", "2026-12-02",
-                _datetime(2026, 12, 2, 11, 59, 59, tzinfo=_timezone(_timedelta(hours=8))))
-        check(promoted is False and reason == "before-12:00-bj" and calls == [],
-              "11:59:59 never promotes and makes no API calls")
-        noon_created = {"created_at": "2026-12-02T04:00:00Z"}  # 北京 12:00，边界时刻等于运行时刻
-        calls, fake = _late_api(noon_created, False)
+                _datetime(2026, 12, 2, 10, 22, 59, tzinfo=_timezone(_timedelta(hours=8))))
+        check(promoted is False and reason == "before-final-slot-start-10:23-bj" and calls == [],
+              "10:22:59 never promotes and makes no API calls")
+        boundary_created = {"created_at": "2026-12-01T18:30:00Z"}  # 北京 12/02 02:30
+        calls, fake = _late_api(boundary_created, False)
         with _mock.patch.object(app, "_github_api_request", fake):
             promoted, _ = app.should_promote_late_partial(
                 "test-token", "2026-12-02",
-                _datetime(2026, 12, 2, 12, 0, tzinfo=_timezone(_timedelta(hours=8))))
-        check(promoted is True, "12:00:00 inclusive promotion boundary")
+                _datetime(2026, 12, 2, 10, 23, tzinfo=_timezone(_timedelta(hours=8))))
+        check(promoted is True, "10:23:00 inclusive promotion boundary")
 
-        # created_at 晚于运行时刻不可信，按 API 错误处理，绝不写入。
+        # created_at 晚于运行时刻不可信，按 API 错误抛出，绝不写入。
         future_created = {"created_at": "2026-12-02T23:00:00Z"}  # 北京 12/03 07:00
         calls, fake = _late_api(future_created, False)
         with _mock.patch.object(app, "_github_api_request", fake):
-            promoted, reason = app.should_promote_late_partial("test-token", "2026-12-02", late_now)
-        check(promoted is False and reason == "late-recovery-verification-failed",
-              "future run created_at cannot promote")
+            try:
+                app.should_promote_late_partial("test-token", "2026-12-02", late_now)
+            except RuntimeError as exc:
+                check("late-recovery-verification-failed" in str(exc),
+                      "future run created_at cannot promote")
+            else:
+                raise AssertionError("future run created_at was accepted")
 
         # 手动触发完全不经过 run-created guard。
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
@@ -728,6 +736,152 @@ def main() -> int:
     publish_pos = workflow.index("name: Publish completion marker")
     persist_pos = workflow.index("name: persist tokens")
     check(publish_pos < persist_pos, "workflow publishes completion artifact before token persistence")
+
+    # 20:00 云端任务的日期归属必须精确到本次 run created_at。实际观测：
+    # 2026-12-04T20:04:00Z = 北京 12/05 04:04，应恢复 12/04，绝不写入 12/05。
+    cloud_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
+                 "GITHUB_RUN_ID", "MIMOTION_DATE")
+    old_cloud_env = {key: os.environ.get(key) for key in cloud_env}
+    old_run_api = app._github_api_request
+    observed_now = _datetime(2026, 12, 5, 4, 4, tzinfo=_timezone(_timedelta(hours=8)))
+    try:
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.CLOUD_SCHEDULE_CRON
+        os.environ["GITHUB_TOKEN"] = "test-token"
+        os.environ["GITHUB_REPOSITORY"] = "owner/repo"
+        os.environ["GITHUB_RUN_ID"] = "123456"
+        os.environ.pop("MIMOTION_DATE", None)
+
+        calls = []
+
+        def _fake_run_api(url, token, payload=None, timeout=None):
+            calls.append(url)
+            assert token == "test-token"
+            return {"created_at": "2026-12-04T20:04:00Z"}
+
+        with _mock.patch.object(app, "_github_api_request", _fake_run_api):
+            inferred, reason = app.resolve_cloud_target_date(observed_now)
+        check(inferred == "2026-12-04" and "mapped-to-yesterday" in reason,
+              "observed 20:04Z Dec 4 / 04:04 Dec 5 cloud run maps to 2026-12-04, never today")
+        check(any("/repos/owner/repo/actions/runs/123456" in url for url in calls),
+              "overnight cloud date uses exact current GITHUB_RUN_ID metadata")
+
+        # 前一日 20:00 之后创建的 run 也归属前一日；今天 10:23–20:00 创建则歧义拒绝。
+        with _mock.patch.object(app, "_github_api_request",
+                                lambda *a, **k: {"created_at": "2026-12-04T12:00:00Z"}):
+            inferred, _ = app.resolve_cloud_target_date(observed_now)
+        check(inferred == "2026-12-04", "previous-day created_at at/after 20:00 BJ maps to previous day")
+        with _mock.patch.object(app, "_github_api_request",
+                                lambda *a, **k: {"created_at": "2026-12-05T12:10:00Z"}):
+            inferred, reason = app.resolve_cloud_target_date(
+                _datetime(2026, 12, 5, 20, 10, tzinfo=_timezone(_timedelta(hours=8)))
+            )
+        check(inferred == "2026-12-05" and "mapped-to-today" in reason,
+              "normal same-day 20:00 cloud run maps to today using exact metadata")
+
+        with _mock.patch.object(app, "_github_api_request",
+                                lambda *a, **k: {"created_at": "2026-12-05T03:00:00Z"}):
+            try:
+                app.resolve_cloud_target_date(
+                    _datetime(2026, 12, 5, 12, 0, tzinfo=_timezone(_timedelta(hours=8)))
+                )
+            except RuntimeError as exc:
+                check("ambiguous" in str(exc), "current-day 10:23–20:00 cloud creation is rejected as ambiguous")
+            else:
+                raise AssertionError("ambiguous cloud creation was accepted")
+
+        # 超过一天、未知 cron 或 API 失败都不猜日期，并发出可见告警。
+        ambiguous_cases = [
+            ({"created_at": "2026-12-03T20:04:00Z"}, observed_now),
+            ({"unexpected": "shape"}, observed_now),
+            (RuntimeError("API down"), observed_now),
+        ]
+        for response, now in ambiguous_cases:
+            if isinstance(response, Exception):
+                side_effect = lambda *a, _exc=response, **k: (_ for _ in ()).throw(_exc)
+                patch = _mock.patch.object(app, "_github_api_request", side_effect)
+            else:
+                patch = _mock.patch.object(app, "_github_api_request", return_value=response)
+            with patch, _mock.patch.object(app, "_dispatch_notify") as notify:
+                try:
+                    app.resolve_cloud_target_date(now)
+                except (RuntimeError, ValueError):
+                    pass
+                else:
+                    raise AssertionError(f"stale/unknown cloud metadata accepted: {response}")
+                app.dispatch_verification_alert("20:00 云端任务", RuntimeError("test-ambiguity"))
+            check(notify.call_count == 1 and "安全跳过" in notify.call_args.args[0],
+                  "cloud ambiguity is observable via notify workflow alert")
+
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
+        with _mock.patch.object(app, "_github_api_request",
+                                lambda *a, **k: {"created_at": "2026-12-04T20:04:00Z"}):
+            try:
+                app.resolve_cloud_target_date(observed_now)
+            except RuntimeError as exc:
+                check("not-a-cloud-scheduled-run" in str(exc), "non-cloud cron cannot use overnight mapping")
+            else:
+                raise AssertionError("non-cloud cron accepted overnight mapping")
+    finally:
+        app._github_api_request = old_run_api
+        for key, value in old_cloud_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    # 同日 partial 的 10:23 起走完整恢复；10:22:59 保持原时间比例，不引入 12:00 宽限期。
+    partial_boundary_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
+                            "GITHUB_RUN_ID")
+    old_partial_boundary_env = {key: os.environ.get(key) for key in partial_boundary_env}
+    old_artifact_check = app._completion_artifact_exists
+    try:
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
+        os.environ["GITHUB_TOKEN"] = "test-token"
+        os.environ["GITHUB_REPOSITORY"] = "owner/repo"
+        os.environ["GITHUB_RUN_ID"] = "123456"
+        app._completion_artifact_exists = lambda token, date, now: False
+        before_boundary = _datetime(2026, 12, 2, 10, 22, 59, tzinfo=_timezone(_timedelta(hours=8)))
+        at_boundary = _datetime(2026, 12, 2, 10, 23, tzinfo=_timezone(_timedelta(hours=8)))
+        check(app.should_skip_partial_run("test-token", "2026-12-02", before_boundary)[0] is False,
+              "10:22:59 partial still follows the original partial path")
+        check(app.should_skip_partial_run("test-token", "2026-12-02", at_boundary)
+              == (True, "reached-final-slot-start-10:23-bj"),
+              "10:23 partial leaves the window for full recovery with no 12:00 grace")
+
+        app._completion_artifact_exists = lambda token, date, now: False
+        run_api_calls = []
+
+        def _fake_partial_run_api(url, token, payload=None, timeout=None):
+            run_api_calls.append(url)
+            return {"created_at": "2026-12-02T01:00:00Z"}  # BJ 09:00, after first partial slot
+
+        late_now = _datetime(2026, 12, 2, 14, 0, tzinfo=_timezone(_timedelta(hours=8)))
+        with _mock.patch.object(app, "_github_api_request", _fake_partial_run_api):
+            promoted, reason = app.should_promote_late_partial("test-token", "2026-12-02", late_now)
+        check(promoted is True and reason == "late-partial-promoted-to-full-recovery",
+              "partial after 10:23 promotes to full recovery without former 12:00 grace")
+        check(any("/actions/runs/123456" in url for url in run_api_calls),
+              "same-day partial promotion also uses exact current run metadata")
+    finally:
+        app._completion_artifact_exists = old_artifact_check
+        for key, value in old_partial_boundary_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    # 跨夜恢复只发区分措辞的成功提醒；成功 marker 在后续 YAML 步骤才上传，不能立刻当作重复执行依据。
+    with _mock.patch.object(app, "_dispatch_notify") as notify:
+        app.notify_overnight_cloud_recovery("2026-12-04", (2, 1, None), "mapped-to-yesterday")
+        check(notify.call_count == 0, "incomplete overnight recovery has no success notice")
+        app.notify_overnight_cloud_recovery("2026-12-04", (2, 2, "marker.txt"), "mapped-to-yesterday")
+        check(notify.call_count == 1
+              and "前一日 20:00" in notify.call_args.args[0]
+              and "2026-12-04" in notify.call_args.args[0]
+              and "而非当天" in notify.call_args.args[1],
+              "overnight success notice distinguishes previous-day recovery from today")
 
     print("ALL SELF-TESTS PASSED")
     return 0
