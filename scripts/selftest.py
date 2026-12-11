@@ -830,6 +830,114 @@ def main() -> int:
             else:
                 os.environ[key] = value
 
+    # Ambiguous 20:00 cloud run created today 10:23–20:00: before alerting, read ONLY
+    # yesterday's completion artifact via the existing helper. Present -> silent exit 0;
+    # missing or lookup error -> keep the original alert; other resolver errors unchanged.
+    # Tested through the small pure helper + typed exception, without live dispatch/writes.
+    ambiguous_created = "2026-12-11T04:58:53Z"  # Beijing 12:58:53, inside 10:23–20:00 window
+    ambiguity_now = _datetime(2026, 12, 11, 12, 59, tzinfo=_timezone(_timedelta(hours=8)))
+    yesterday_date = "2026-12-10"
+
+    # The ambiguous condition raises a distinct, typed error (not a generic RuntimeError
+    # that other resolver failures could accidentally match).
+    check(issubclass(app.CloudTargetDateAmbiguousError, RuntimeError)
+          and app.CloudTargetDateAmbiguousError.TOKEN == "created-today-10:23-to-20:00-ambiguous"
+          and "ambiguous" in str(app.CloudTargetDateAmbiguousError()),
+          "today-10:23-to-20:00 ambiguity is a typed, identifiable exception")
+    check(app.CloudTargetDateAmbiguousError().args[0]
+          != "cloud-date-verification-failed: run-created-at-outside-bounded-24h-window",
+          "other resolver errors cannot be confused with the ambiguous condition")
+
+    # The helper is read-only and delegates to the existing artifact lookup with yesterday's
+    # Beijing date, preserving the token and runtime timestamp.
+    calls = []
+    with _mock.patch.object(app, "_completion_artifact_exists",
+                            lambda tok, date, now: calls.append((tok, date, now)) or True):
+        check(app.ambiguous_cloud_yesterday_complete("test-token", ambiguity_now) is True,
+              "ambiguous cloud: yesterday artifact present -> read-only precheck returns true")
+    check(len(calls) == 1 and calls[0] == ("test-token", yesterday_date, ambiguity_now),
+          "ambiguous cloud precheck queries exact yesterday Beijing artifact via existing helper")
+
+    calls = []
+    with _mock.patch.object(app, "_completion_artifact_exists",
+                            lambda tok, date, now: calls.append((tok, date, now)) or False):
+        check(app.ambiguous_cloud_yesterday_complete("test-token", ambiguity_now) is False,
+              "ambiguous cloud: yesterday artifact missing -> caller still alerts")
+    check(len(calls) == 1 and calls[0][1] == yesterday_date,
+          "missing artifact still performs exactly one yesterday lookup")
+
+    def _raise_artifact_lookup(*_a, **_k):
+        raise RuntimeError("artifact API down")
+
+    with _mock.patch.object(app, "_completion_artifact_exists", _raise_artifact_lookup):
+        check(app.ambiguous_cloud_yesterday_complete("test-token", ambiguity_now) is False,
+              "ambiguous cloud: yesterday artifact lookup error -> caller still alerts")
+
+    # Injected lookup exercises the same code path with a realistic yesterday artifact
+    # (expires after now) while keeping the test isolated from the network.
+    yesterday_artifact = {
+        "name": f"mimotion-complete-{yesterday_date}",
+        "expired": False, "deleted_at": None,
+        "expires_at": "2026-12-17T04:00:00Z",
+    }
+    with _mock.patch.object(app, "_github_api_request",
+                            lambda *a, **k: {"artifacts": [yesterday_artifact]}):
+        check(app._completion_artifact_exists("test-token", yesterday_date, ambiguity_now) is True,
+              "yesterday completion artifact with exact name and unexpired TTL is valid")
+
+    # Only the ambiguous condition should be caught by the typed handler. Verify the
+    # resolver still raises that exact type for created_at 04:58:53Z on 2026-12-11,
+    # and raises plain RuntimeError for the neighboring non-ambiguous cases.
+    cloud_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
+                 "GITHUB_RUN_ID")
+    old_cloud_env = {key: os.environ.get(key) for key in cloud_env}
+    try:
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.CLOUD_SCHEDULE_CRON
+        os.environ["GITHUB_TOKEN"] = "test-token"
+        os.environ["GITHUB_REPOSITORY"] = "owner/repo"
+        os.environ["GITHUB_RUN_ID"] = "123456"
+        with _mock.patch.object(app, "_github_api_request",
+                                lambda *a, **k: {"created_at": ambiguous_created}):
+            try:
+                app.resolve_cloud_target_date(ambiguity_now)
+            except app.CloudTargetDateAmbiguousError:
+                print("PASS 2026-12-11T04:58:53Z cloud run raises typed ambiguity error")
+            else:
+                raise AssertionError("ambiguous cloud run did not raise typed error")
+        # Neighboring windows still map to a date; they must NOT be typed as the
+        # special ambiguity that triggers the yesterday-artifact precheck.
+        for created, now, expected_date in [
+            ("2026-12-11T01:00:00Z", ambiguity_now, "2026-12-10"),  # Beijing 09:00, before 10:23
+            ("2026-12-11T12:10:00Z",
+             _datetime(2026, 12, 11, 20, 11, tzinfo=_timezone(_timedelta(hours=8))),
+             "2026-12-11"),  # Beijing 20:10, at/after 20:00
+        ]:
+            with _mock.patch.object(app, "_github_api_request",
+                                    lambda *a, _c=created, **k: {"created_at": _c}):
+                inferred, _reason = app.resolve_cloud_target_date(now)
+            check(inferred == expected_date,
+                  f"non-ambiguous cloud creation {created} maps to {expected_date} without typed ambiguity")
+
+        # Truly stale/out-of-window creation stays an ordinary verification failure,
+        # distinct from the typed ambiguity that reads yesterday's artifact.
+        with _mock.patch.object(app, "_github_api_request",
+                                lambda *a, **k: {"created_at": "2026-12-09T01:00:00Z"}):
+            try:
+                app.resolve_cloud_target_date(ambiguity_now)
+            except app.CloudTargetDateAmbiguousError:
+                raise AssertionError("stale cloud creation mis-typed as the 10:23–20:00 ambiguity")
+            except RuntimeError:
+                print("PASS stale cloud creation stays ordinary error, no yesterday-artifact precheck")
+            else:
+                raise AssertionError("stale cloud creation accepted")
+    finally:
+        for key, value in old_cloud_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
     # 同日 partial 的 10:23 起走完整恢复；10:22:59 保持原时间比例，不引入 12:00 宽限期。
     partial_boundary_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
                             "GITHUB_RUN_ID")

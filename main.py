@@ -63,6 +63,21 @@ LATE_RECOVERY_START_BJ = FINAL_START_BJ
 # 今天 10:23–20:00 与更早/更晚都视为歧义，绝不猜日期，也不自动跨过一天。
 OVERNIGHT_CLOUD_END_BJ = FINAL_START_BJ
 PREVIOUS_CLOUD_SLOT_BJ = _dt_time(20, 0)
+
+
+class CloudTargetDateAmbiguousError(RuntimeError):
+    """仅表示云端 run 创建于今天 10:23–20:00，目标北京日期无法唯一判定。
+
+    这是唯一允许在告警前预检“昨天完成 artifact”的条件；其他查询/日期错误
+    仍走原有告警，不读取 artifact，也不隐藏可验证性失败。
+    """
+
+    TOKEN = "created-today-10:23-to-20:00-ambiguous"
+
+    def __init__(self, message=None):
+        super().__init__(message or f"cloud-date-verification-failed: {self.TOKEN}")
+
+
 # GitHub schedule 事件只带 cron 字面量，不带“本应触发的 slot 时间”。
 # 只把当前明确的 partial cron 列为可升级候选；历史/未知 cron 一律不 promotion。
 # UTC cron -> 北京时间槽位：30 0,1,18,20,22 * * * => 08:30/09:30/02:30/04:30/06:30。
@@ -587,13 +602,35 @@ def resolve_cloud_target_date(now):
             )
         if created_bj.time() >= PREVIOUS_CLOUD_SLOT_BJ:
             return bj_date.isoformat(), "cloud-created-today-at-or-after-20:00-mapped-to-today"
-        # 今天 10:23 到 20:00 的创建时间无法唯一归属，拒绝猜测。
-        raise RuntimeError("cloud-date-verification-failed: created-today-10:23-to-20:00-ambiguous")
+        # 今天 10:23 到 20:00 的创建时间无法唯一归属，拒绝猜测；仅此条件可预检昨天凭证。
+        raise CloudTargetDateAmbiguousError()
     if created_bj.date() == bj_date - timedelta(days=1) and created_bj.time() >= PREVIOUS_CLOUD_SLOT_BJ:
         return (bj_date - timedelta(days=1)).isoformat(), (
             "cloud-created-yesterday-at-or-after-20:00-mapped-to-yesterday"
         )
     raise RuntimeError("cloud-date-verification-failed: run-created-at-outside-bounded-24h-window")
+
+
+def ambiguous_cloud_yesterday_complete(token, now, artifact_lookup=None):
+    """歧义云端 run 的只读预检：仅查“此前一日”完成凭证，查询失败按缺失处理。
+
+    不写任何文件、不发通知；调用方仅在拿到 True 时静默退出，否则继续原有告警。
+    artifact_lookup 仅供离线测试注入，默认是现成的 _completion_artifact_exists。
+    """
+    now = _to_beijing(now)
+    yesterday = (now.date() - timedelta(days=1)).isoformat()
+    lookup = artifact_lookup if artifact_lookup is not None else _completion_artifact_exists
+    try:
+        complete = bool(lookup(token, yesterday, now))
+    except Exception as exc:
+        print(f"昨天（{yesterday}）完成凭证查询失败，继续告警：{exc}")
+        return False
+    if complete:
+        print(
+            f"云端任务创建于今天 10:23–20:00，日期归属歧义；"
+            f"昨天（{yesterday}）已有有效完成凭证，无需告警或补跑，安全跳过"
+        )
+    return complete
 
 
 def dispatch_verification_alert(stage, exc):
@@ -718,6 +755,14 @@ if __name__ == "__main__":
     if cloud_recovery:
         try:
             inferred_date, cloud_target_reason = resolve_cloud_target_date(time_bj)
+        except CloudTargetDateAmbiguousError as exc:
+            # 仅 10:23–20:00 创建这一歧义条件：告警前只读核对此前一日完成凭证。
+            # 有凭证说明昨日已达标，静默退出；凭证缺失或查询失败仍发可见告警。
+            if ambiguous_cloud_yesterday_complete(token, time_bj):
+                raise SystemExit(0)
+            print(f"云端任务日期无法唯一确认，安全跳过：{exc}")
+            dispatch_verification_alert("20:00 云端任务", exc)
+            raise SystemExit(0)
         except Exception as exc:
             print(f"云端任务日期无法唯一确认，安全跳过：{exc}")
             dispatch_verification_alert("20:00 云端任务", exc)
