@@ -42,6 +42,8 @@ LOCAL_RECHECK_INTERVAL_SECONDS = 45
 GH_AUTH_TIMEOUT_SECONDS = 30
 GH_API_TIMEOUT_SECONDS = 60
 GH_COMMAND_TIMEOUT_SECONDS = 60
+GH_AUTH_MAX_ATTEMPTS = 3
+GH_AUTH_RETRY_DELAY_SECONDS = 5
 
 
 def log(message: str) -> None:
@@ -145,25 +147,67 @@ def expected_artifact_name(check_day: datetime.date) -> str:
     return "{}{}".format(ARTIFACT_PREFIX, check_day.isoformat())
 
 
+def is_gh_network_failure(text: str) -> bool:
+    """gh 输出（stderr+stdout）是否属于网络/超时类失败，不区分大小写。"""
+    lowered = (text or "").lower()
+    markers = (
+        "timeout",
+        "timed out",
+        "tls handshake",
+        "connection reset",
+        "connection refused",
+        "no such host",
+        "dial tcp",
+        "i/o timeout",
+        "eof",
+        "network is unreachable",
+        "超时",
+    )
+    return any(marker in lowered for marker in markers)
+
+
 def check_gh() -> int:
     if shutil.which("gh") is None:
         return fail("未找到 gh CLI，请先安装 GitHub CLI（https://cli.github.com/）。", 2)
-    try:
-        proc = subprocess.run(
-            ["gh", "auth", "status"],
-            capture_output=True,
-            text=True,
-            timeout=GH_AUTH_TIMEOUT_SECONDS,
+
+    attempts = 0
+    network_failure = False
+    detail = ""
+    while attempts < GH_AUTH_MAX_ATTEMPTS:
+        attempts += 1
+        try:
+            proc = subprocess.run(
+                ["gh", "auth", "status"],
+                capture_output=True,
+                text=True,
+                timeout=GH_AUTH_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            network_failure = True
+            detail = "gh auth status 超时（{} 秒）".format(GH_AUTH_TIMEOUT_SECONDS)
+        else:
+            if proc.returncode == 0:
+                return 0
+            detail = (proc.stderr or proc.stdout or "").strip()
+            # stderr 与 stdout 合并判断，避免网络标记分散在两处时漏判。
+            combined = "{} {}".format(proc.stderr or "", proc.stdout or "")
+            network_failure = is_gh_network_failure(combined)
+
+        if not network_failure or attempts >= GH_AUTH_MAX_ATTEMPTS:
+            break
+        warn(
+            "gh 预检遇到网络/超时问题（第 {}/{} 次），{} 秒后重试。".format(
+                attempts, GH_AUTH_MAX_ATTEMPTS, GH_AUTH_RETRY_DELAY_SECONDS
+            )
         )
-    except subprocess.TimeoutExpired:
-        return fail("gh auth status 超时，请检查 GitHub CLI 状态。", 2)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
+        time.sleep(GH_AUTH_RETRY_DELAY_SECONDS)
+
+    if network_failure:
         return fail(
-            "gh 未登录或认证无效：{}".format(detail or "请先运行 gh auth login"),
+            "gh 预检遇到网络/超时问题（已尝试 {} 次）：{}".format(attempts, detail),
             2,
         )
-    return 0
+    return fail("gh 未登录或认证无效：{}".format(detail or "请先运行 gh auth login"), 2)
 
 
 def parse_json_stream(text: str) -> List[Dict[str, Any]]:

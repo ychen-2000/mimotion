@@ -9,6 +9,7 @@ import io
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -77,6 +78,70 @@ class FakeGh:
         self.calls.append(("run", list(cmd)))
         self.commands.append(list(cmd))
         return mock.Mock(returncode=0, stdout="", stderr="")
+
+
+class CheckGhTest(unittest.TestCase):
+    """check_gh() 的网络/超时重试与措辞修正。"""
+
+    def capture(self):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        return contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), stdout, stderr
+
+    def invoke_check_gh(self, side_effect):
+        out, err, stdout, stderr = self.capture()
+        with mock.patch.object(check_daily.shutil, "which", return_value="/usr/bin/gh"), \
+                mock.patch.object(check_daily.subprocess, "run", side_effect=side_effect) as run, \
+                mock.patch.object(check_daily.time, "sleep") as sleep:
+            with out, err:
+                code = check_daily.check_gh()
+        return code, stdout.getvalue(), stderr.getvalue(), run, sleep
+
+    def test_gh_timeout_then_success_retries(self):
+        timeout = subprocess.TimeoutExpired(["gh", "auth", "status"],
+                                            check_daily.GH_AUTH_TIMEOUT_SECONDS)
+        success = mock.Mock(returncode=0, stdout="", stderr="")
+        code, stdout, stderr, run, sleep = self.invoke_check_gh([timeout, success])
+        self.assertEqual(0, code)
+        self.assertEqual(2, run.call_count)
+        self.assertEqual(1, sleep.call_count)
+        self.assertIn("第 1/3 次", stderr)
+
+    def test_gh_tls_handshake_timeout_then_success_retries(self):
+        failed = mock.Mock(returncode=1, stdout="", stderr="Error: Get: TLS handshake timeout")
+        success = mock.Mock(returncode=0, stdout="", stderr="")
+        code, stdout, stderr, run, sleep = self.invoke_check_gh([failed, success])
+        self.assertEqual(0, code)
+        self.assertEqual(2, run.call_count)
+        self.assertEqual(1, sleep.call_count)
+        self.assertIn("第 1/3 次", stderr)
+
+    def test_gh_persistent_network_failure_stops_at_max_attempts(self):
+        failed = mock.Mock(returncode=1, stdout="", stderr="TLS handshake timeout")
+        code, stdout, stderr, run, sleep = self.invoke_check_gh([failed, failed, failed])
+        self.assertNotEqual(0, code)
+        self.assertEqual(check_daily.GH_AUTH_MAX_ATTEMPTS, run.call_count)
+        self.assertEqual(check_daily.GH_AUTH_MAX_ATTEMPTS - 1, sleep.call_count)
+        self.assertIn("网络/超时", stderr)
+        self.assertIn("已尝试 3 次", stderr)
+
+    def test_gh_not_logged_in_does_not_retry(self):
+        failed = mock.Mock(returncode=1, stdout="",
+                           stderr="You are not logged into any GitHub hosts.")
+        code, stdout, stderr, run, sleep = self.invoke_check_gh([failed])
+        self.assertNotEqual(0, code)
+        self.assertEqual(1, run.call_count)
+        self.assertEqual(0, sleep.call_count)
+        self.assertIn("未登录", stderr)
+        self.assertNotIn("网络/超时", stderr)
+
+    def test_is_gh_network_failure(self):
+        for text in ("TLS handshake timeout", "i/o timeout", "connection reset",
+                     "timeout trying to log in", "dial tcp", "网络超时"):
+            self.assertTrue(check_daily.is_gh_network_failure(text), text)
+        for text in ("not logged into any GitHub hosts", "invalid token"):
+            self.assertFalse(check_daily.is_gh_network_failure(text), text)
+        self.assertFalse(check_daily.is_gh_network_failure(""))
 
 
 class CheckDailyTest(unittest.TestCase):
