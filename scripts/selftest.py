@@ -938,6 +938,58 @@ def main() -> int:
             else:
                 os.environ[key] = value
 
+    # 2026-12-15 真实故障回放：20:00 云端任务次日 17:08 才启动，昨天已有凭证，
+    # 但当天还没有凭证。旧逻辑查到昨天完成后直接静默退出，导致当天无人补跑。
+    replay_now = _datetime(2026, 12, 15, 17, 8, 25, tzinfo=_timezone(_timedelta(hours=8)))
+    replay_created = "2026-12-15T09:08:02Z"  # 北京 17:08:02，落在 10:23–20:00 歧义窗口
+    replay_yesterday = "2026-12-14"
+    # 上面的 finally 已恢复环境变量；这里重新声明云端定时任务身份。
+    replay_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
+                  "GITHUB_RUN_ID")
+    old_replay_env = {key: os.environ.get(key) for key in replay_env}
+    try:
+        os.environ["GITHUB_EVENT_NAME"] = "schedule"
+        os.environ["GITHUB_EVENT_SCHEDULE"] = app.CLOUD_SCHEDULE_CRON
+        os.environ["GITHUB_TOKEN"] = "test-token"
+        os.environ["GITHUB_REPOSITORY"] = "owner/repo"
+        os.environ["GITHUB_RUN_ID"] = "123456"
+        with _mock.patch.object(app, "_github_api_request",
+                                lambda *a, **k: {"created_at": replay_created}):
+            try:
+                app.resolve_cloud_target_date(replay_now)
+            except app.CloudTargetDateAmbiguousError:
+                print("PASS 2026-12-15T09:08:02Z delayed cloud run is typed as ambiguous")
+            else:
+                raise AssertionError("2026-12-15 delayed cloud run was not ambiguous")
+    finally:
+        for key, value in old_replay_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    # 昨天有凭证：不再静默退出，而是转为检查今天，交给后续恢复流程补跑。
+    replay_calls = []
+    with _mock.patch.object(app, "_completion_artifact_exists",
+                            lambda tok, date, now: replay_calls.append((date, now)) or True):
+        resolved = app.resolve_ambiguous_cloud_target("test-token", replay_now)
+    check(resolved is not None and resolved[0] == "2026-12-15",
+          "yesterday complete + today incomplete -> delayed cloud run targets today, not silent exit")
+    check(resolved[1] == "ambiguous-cloud-yesterday-complete-target-today",
+          "delayed cloud run records that it switched to today after yesterday was confirmed")
+    check(replay_calls == [(replay_yesterday, replay_now)],
+          "delayed cloud run still verifies yesterday exactly once, never writes or queries today here")
+
+    # 昨天没有凭证：日期仍不唯一，必须告警而不是猜测补跑今天或昨天。
+    with _mock.patch.object(app, "_completion_artifact_exists", lambda *a, **k: False):
+        check(app.resolve_ambiguous_cloud_target("test-token", replay_now) is None,
+              "yesterday incomplete -> delayed cloud run keeps alerting instead of guessing")
+
+    # 昨天凭证查询失败：按未完成处理，仍然告警。
+    with _mock.patch.object(app, "_completion_artifact_exists", _raise_artifact_lookup):
+        check(app.resolve_ambiguous_cloud_target("test-token", replay_now) is None,
+              "yesterday artifact lookup error -> delayed cloud run keeps alerting")
+
     # 同日 partial 的 10:23 起走完整恢复；10:22:59 保持原时间比例，不引入 12:00 宽限期。
     partial_boundary_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
                             "GITHUB_RUN_ID")

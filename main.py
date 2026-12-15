@@ -628,9 +628,25 @@ def ambiguous_cloud_yesterday_complete(token, now, artifact_lookup=None):
     if complete:
         print(
             f"云端任务创建于今天 10:23–20:00，日期归属歧义；"
-            f"昨天（{yesterday}）已有有效完成凭证，无需告警或补跑，安全跳过"
+            f"昨天（{yesterday}）已有有效完成凭证，这条迟到任务不再按昨天补跑"
         )
     return complete
+
+
+def resolve_ambiguous_cloud_target(token, now, artifact_lookup=None):
+    """日期歧义的迟到云端任务如何收尾，返回 (目标日期, 说明) 或 None。
+
+    - 昨天已有凭证：这条任务对昨天已无事可做，但今天可能还没有人补跑，
+      因此转为检查今天，由后续恢复流程决定跳过或完整补跑。
+    - 昨天无凭证或查询失败：日期仍不唯一，返回 None，调用方告警且不写入。
+    """
+    if not ambiguous_cloud_yesterday_complete(token, now, artifact_lookup):
+        return None
+    now = _to_beijing(now)
+    return (
+        now.date().isoformat(),
+        "ambiguous-cloud-yesterday-complete-target-today",
+    )
 
 
 def dispatch_verification_alert(stage, exc):
@@ -756,11 +772,17 @@ if __name__ == "__main__":
         try:
             inferred_date, cloud_target_reason = resolve_cloud_target_date(time_bj)
         except CloudTargetDateAmbiguousError as exc:
-            # 仅 10:23–20:00 创建这一歧义条件：告警前只读核对此前一日完成凭证。
-            # 有凭证说明昨日已达标，静默退出；凭证缺失或查询失败仍发可见告警。
-            if ambiguous_cloud_yesterday_complete(token, time_bj):
+            # 仅 10:23–20:00 创建这一歧义条件：只读核对此前一日完成凭证。
+            # 昨天有凭证则转为检查今天（有凭证跳过，无凭证完整补跑）；
+            # 昨天无凭证或查询失败时日期仍不唯一，保持告警且不写入。
+            ambiguous_target = resolve_ambiguous_cloud_target(token, time_bj)
+            if ambiguous_target is None:
+                print(f"云端任务日期无法唯一确认，安全跳过：{exc}")
+                dispatch_verification_alert("20:00 云端任务", exc)
                 raise SystemExit(0)
-            print(f"云端任务日期无法唯一确认，安全跳过：{exc}")
+            target_date, cloud_target_reason = ambiguous_target
+            os.environ["MIMOTION_DATE"] = target_date
+            print(f"这条迟到任务转为检查今天（{target_date}）是否需要完整补跑")
             dispatch_verification_alert("20:00 云端任务", exc)
             raise SystemExit(0)
         except Exception as exc:
