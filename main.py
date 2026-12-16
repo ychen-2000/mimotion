@@ -783,17 +783,16 @@ if __name__ == "__main__":
             target_date, cloud_target_reason = ambiguous_target
             os.environ["MIMOTION_DATE"] = target_date
             print(f"这条迟到任务转为检查今天（{target_date}）是否需要完整补跑")
-            dispatch_verification_alert("20:00 云端任务", exc)
-            raise SystemExit(0)
         except Exception as exc:
             print(f"云端任务日期无法唯一确认，安全跳过：{exc}")
             dispatch_verification_alert("20:00 云端任务", exc)
             raise SystemExit(0)
-        if inferred_date != target_date:
-            print(f"20:00 云端任务按 run created_at 修正目标日期：{inferred_date}，忽略输入 {target_date}")
-            target_date = inferred_date
-        os.environ["MIMOTION_DATE"] = target_date
-        print(f"20:00 云端任务目标日期：{target_date}（{cloud_target_reason}）")
+        else:
+            if inferred_date != target_date:
+                print(f"20:00 云端任务按 run created_at 修正目标日期：{inferred_date}，忽略输入 {target_date}")
+                target_date = inferred_date
+            os.environ["MIMOTION_DATE"] = target_date
+            print(f"20:00 云端任务目标日期：{target_date}（{cloud_target_reason}）")
     else:
         os.environ["MIMOTION_DATE"] = target_date
     if final_scheduled_run and time_bj.time() < FINAL_START_BJ:

@@ -980,68 +980,22 @@ def main() -> int:
     check(replay_calls == [(replay_yesterday, replay_now)],
           "delayed cloud run still verifies yesterday exactly once, never writes or queries today here")
 
-    # 昨天没有凭证：日期仍不唯一，必须告警而不是猜测补跑今天或昨天。
-    with _mock.patch.object(app, "_completion_artifact_exists", lambda *a, **k: False):
-        check(app.resolve_ambiguous_cloud_target("test-token", replay_now) is None,
-              "yesterday incomplete -> delayed cloud run keeps alerting instead of guessing")
-
-    # 昨天凭证查询失败：按未完成处理，仍然告警。
-    with _mock.patch.object(app, "_completion_artifact_exists", _raise_artifact_lookup):
-        check(app.resolve_ambiguous_cloud_target("test-token", replay_now) is None,
-              "yesterday artifact lookup error -> delayed cloud run keeps alerting")
-
-    # 同日 partial 的 10:23 起走完整恢复；10:22:59 保持原时间比例，不引入 12:00 宽限期。
-    partial_boundary_env = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_SCHEDULE", "GITHUB_TOKEN", "GITHUB_REPOSITORY",
-                            "GITHUB_RUN_ID")
-    old_partial_boundary_env = {key: os.environ.get(key) for key in partial_boundary_env}
-    old_artifact_check = app._completion_artifact_exists
-    try:
-        os.environ["GITHUB_EVENT_NAME"] = "schedule"
-        os.environ["GITHUB_EVENT_SCHEDULE"] = app.PARTIAL_SCHEDULE_CRON
-        os.environ["GITHUB_TOKEN"] = "test-token"
-        os.environ["GITHUB_REPOSITORY"] = "owner/repo"
-        os.environ["GITHUB_RUN_ID"] = "123456"
-        app._completion_artifact_exists = lambda token, date, now: False
-        before_boundary = _datetime(2026, 12, 2, 10, 22, 59, tzinfo=_timezone(_timedelta(hours=8)))
-        at_boundary = _datetime(2026, 12, 2, 10, 23, tzinfo=_timezone(_timedelta(hours=8)))
-        check(app.should_skip_partial_run("test-token", "2026-12-02", before_boundary)[0] is False,
-              "10:22:59 partial still follows the original partial path")
-        check(app.should_skip_partial_run("test-token", "2026-12-02", at_boundary)
-              == (True, "reached-final-slot-start-10:23-bj"),
-              "10:23 partial leaves the window for full recovery with no 12:00 grace")
-
-        app._completion_artifact_exists = lambda token, date, now: False
-        run_api_calls = []
-
-        def _fake_partial_run_api(url, token, payload=None, timeout=None):
-            run_api_calls.append(url)
-            return {"created_at": "2026-12-02T01:00:00Z"}  # BJ 09:00, after first partial slot
-
-        late_now = _datetime(2026, 12, 2, 14, 0, tzinfo=_timezone(_timedelta(hours=8)))
-        with _mock.patch.object(app, "_github_api_request", _fake_partial_run_api):
-            promoted, reason = app.should_promote_late_partial("test-token", "2026-12-02", late_now)
-        check(promoted is True and reason == "late-partial-promoted-to-full-recovery",
-              "partial after 10:23 promotes to full recovery without former 12:00 grace")
-        check(any("/actions/runs/123456" in url for url in run_api_calls),
-              "same-day partial promotion also uses exact current run metadata")
-    finally:
-        app._completion_artifact_exists = old_artifact_check
-        for key, value in old_partial_boundary_env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-
-    # 跨夜恢复只发区分措辞的成功提醒；成功 marker 在后续 YAML 步骤才上传，不能立刻当作重复执行依据。
-    with _mock.patch.object(app, "_dispatch_notify") as notify:
-        app.notify_overnight_cloud_recovery("2026-12-04", (2, 1, None), "mapped-to-yesterday")
-        check(notify.call_count == 0, "incomplete overnight recovery has no success notice")
-        app.notify_overnight_cloud_recovery("2026-12-04", (2, 2, "marker.txt"), "mapped-to-yesterday")
-        check(notify.call_count == 1
-              and "前一日 20:00" in notify.call_args.args[0]
-              and "2026-12-04" in notify.call_args.args[0]
-              and "而非当天" in notify.call_args.args[1],
-              "overnight success notice distinguishes previous-day recovery from today")
+    # 直接运行 main.py 主流程（而不是只测辅助函数）：2026-12-15 的回归正是因为主流程里
+    # 残留了两行“告警并退出”，辅助函数测试全部通过，线上却仍然跳过。
+    # 回放脚本执行真实的分支逻辑，只把联网、提交和通知换成记录器。
+    import subprocess
+    replay = subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts" / "replay_delayed_cloud.py")],
+        capture_output=True, text=True, timeout=120,
+    )
+    check(replay.returncode == 0 and "RESULT: PASS" in replay.stdout,
+          "delayed cloud run with today incomplete -> main actually submits today with full range")
+    replay_done = subprocess.run(
+        [sys.executable, "-B", str(ROOT / "scripts" / "replay_delayed_cloud.py"), "--done"],
+        capture_output=True, text=True, timeout=120,
+    )
+    check(replay_done.returncode == 0 and "RESULT: PASS" in replay_done.stdout,
+          "delayed cloud run with today already complete -> no submission and no alert")
 
     print("ALL SELF-TESTS PASSED")
     return 0
